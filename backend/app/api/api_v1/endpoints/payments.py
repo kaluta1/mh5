@@ -353,6 +353,11 @@ async def create_payment(
             or Decimal(str(existing.amount)) != expected_amount
         ):
             raise HTTPException(status_code=409, detail="Idempotency key is already used for another order")
+        if soncopay_payments.is_soncopay(existing) and request.payment_method is not None and (
+                soncopay_payments.deposit_method(existing)
+                != (request.payment_method or soncopay_payments.METHOD_USDT_BSC).strip().lower()):
+            # The same order with another method is not this order: never answer with the earlier method.
+            raise HTTPException(status_code=409, detail="Idempotency key is already used for another order")
         if not existing.external_payment_id:
             if soncopay_payments.is_soncopay(existing) and existing.status == DepositStatus.FAILED:
                 # SoncoPay returns the same payment for the same order_id: a retry is safe, but only
@@ -691,6 +696,63 @@ async def get_payment_status(
             logger.warning("NOWPayments sync failed for deposit %s: %s", deposit_id, exc)
 
     return deposit_status_payload(deposit)
+
+
+class MobileMoneyRequest(BaseModel):
+    # The number that approves the payment on its phone. Never a PIN: MyHigh5 never asks for one.
+    phone: str = Field(min_length=1, max_length=32)
+    # SoncoPay's figure the member saw and confirmed (GET .../mobile-money/quote).
+    confirmed_total: str = Field(min_length=1, max_length=32)
+    confirmed_currency: str = Field(min_length=1, max_length=10)
+
+
+MOBILE_MONEY_LIMIT, MOBILE_MONEY_WINDOW = 6, 600        # phone requests per member per 10 minutes
+
+
+@router.get("/soncopay/{deposit_id}/mobile-money/quote")
+async def mobile_money_quote(
+    deposit_id: int,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """What the member's phone will be asked for this mobile money payment (SoncoPay's own figure)."""
+    from app.services import soncopay_mobile_money as smm
+
+    try:
+        return await smm.quote(db, deposit_id, current_user.id)
+    except smm.MobileMoneyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from None
+    except SoncoPayError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=PROVIDER_UNAVAILABLE_DETAIL) from None
+
+
+@router.post("/soncopay/{deposit_id}/mobile-money/request")
+async def mobile_money_request(
+    deposit_id: int,
+    body: MobileMoneyRequest,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Send ONE approval request to the member's phone, after they confirmed the amount. Never twice while one
+    is waiting; nothing is credited here (only SoncoPay's paid answer, read by the usual path, confirms)."""
+    from app.services import soncopay_mobile_money as smm
+
+    if _is_rate_limited(f"mm-request:{current_user.id}", MOBILE_MONEY_LIMIT, MOBILE_MONEY_WINDOW):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail={"code": "TOO_MANY_REQUESTS",
+                                    "message": "Too many payment requests. Please wait a few minutes."})
+    try:
+        return await smm.request_on_phone(db, deposit_id, current_user.id, phone=body.phone,
+                                          confirmed_total=body.confirmed_total,
+                                          confirmed_currency=body.confirmed_currency)
+    except smm.MobileMoneyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from None
+    except SoncoPayError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=PROVIDER_UNAVAILABLE_DETAIL) from None
 
 
 @router.get("/invoice/{deposit_id}", response_class=HTMLResponse)

@@ -57,8 +57,8 @@ import { paymentService, PaymentResponse, VerifiedUser, PaymentRecipient } from 
 import {
   CHECKOUT_UNAVAILABLE_TEXT, CheckoutUnavailableError, isFinalState, isSoncoPay, paymentStateText, safeCheckoutUrl,
   parseSoncoPayMethods, soncopayMethodLabel, type SoncoPayMethodOption,
-  type CheckoutAvailability,
-} from '@/lib/payment-gateway'
+  type CheckoutAvailability, countryName, isMobileMoneyMethod, PAYMENT_POLL_STOP_AFTER_MS, PAYMENT_SLOW_AFTER_MS, PAYMENT_SLOW_TEXT } from '@/lib/payment-gateway'
+import { MobileMoneyPayment } from '@/components/dialogs/mobile-money-payment'
 
 interface PaymentMethod {
   id: string
@@ -223,16 +223,27 @@ export function PaymentDialog({
     return () => { cancelled = true }
   }, [open])
 
-  // Poll NOWPayments while on payment step
+  // Poll the gateway while on the payment step (mobile money polls in its own step). The page says so when a
+  // payment takes long and stops checking by itself after a while; it never fails a payment on its own.
+  const [slowPayment, setSlowPayment] = useState(false)
   useEffect(() => {
     if (!open || step !== 'payment' || !payment?.deposit_id || paymentConfirmed) {
       return
     }
+    if (isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method)) return
 
     const token = localStorage.getItem('access_token')
     if (!token) return
+    const startedAt = Date.now()
 
     const poll = async () => {
+      const elapsed = Date.now() - startedAt
+      if (elapsed >= PAYMENT_SLOW_AFTER_MS) setSlowPayment(true)
+      if (elapsed >= PAYMENT_POLL_STOP_AFTER_MS && pollingIntervalRef.current) {
+        clearInterval(pollingIntervalRef.current)                    // the member can still check by hand
+        pollingIntervalRef.current = null
+        return
+      }
       try {
         const status = await paymentService.getPaymentStatus(token, payment.deposit_id)
         if (status.is_confirmed) {
@@ -271,7 +282,7 @@ export function PaymentDialog({
         pollingIntervalRef.current = null
       }
     }
-  }, [open, step, payment?.deposit_id, paymentConfirmed, onPaymentInitiated, t])
+  }, [open, step, payment, payment?.deposit_id, paymentConfirmed, onPaymentInitiated, t])
 
   // Load NOWPayments pay currencies on method step (SoncoPay offers its methods on its own page)
   useEffect(() => {
@@ -545,6 +556,7 @@ export function PaymentDialog({
     setStatusMessage(null)
     setIsCheckingPayment(false)
     setPaymentConfirmed(false)
+    setSlowPayment(false)
     setShowCloseConfirm(false)
     setIncludeMyself(true)
     setMyselfProduct(initialProductCode as 'kyc' | 'mfm_membership' | 'annual_membership')
@@ -563,6 +575,10 @@ export function PaymentDialog({
     if (step === 'payment') {
       setStep('method')
       setPayment(null)
+      setStatusMessage(null)
+      setSlowPayment(false)
+      // Another choice is another order: the earlier one keeps its own method (and is still reconciled).
+      paymentIdempotencyKeyRef.current = null
     } else if (step === 'method') {
       setStep('recipients')
       setSelectedMethod(null)
@@ -1024,7 +1040,7 @@ export function PaymentDialog({
                         className="w-full rounded-md border border-gray-300 bg-white p-2 text-sm dark:border-gray-600 dark:bg-gray-900"
                       >
                         <option value="">{t('payment.choose_country') || 'Choose your country'}</option>
-                        {countries.map((c) => <option key={c} value={c}>{c}</option>)}
+                        {countries.map((c) => <option key={c} value={c}>{countryName(c)}</option>)}
                       </select>
                     )}
                     <select
@@ -1048,7 +1064,7 @@ export function PaymentDialog({
                       {t('payment.continue') || 'Continue'}
                     </Button>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
-                      {t('payment.mobile_money_note') || 'SoncoPay asks for your phone number and sends the payment request to your phone.'}
+                      {t('payment.mobile_money_note_v2') || 'Next, you will see the exact amount in your currency, enter your number and approve the request on your phone.'}
                     </p>
                   </div>
                 )
@@ -1121,8 +1137,35 @@ export function PaymentDialog({
             </div>
           )}
 
+          {/* Step 3: SoncoPay mobile money (phone approval on this page) */}
+          {step === 'payment' && payment && isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method) && (
+            <div className="space-y-3">
+              <MobileMoneyPayment
+                depositId={payment.deposit_id}
+                orderId={payment.order_id}
+                priceAmount={payment.price_amount}
+                priceCurrency={payment.price_currency}
+                methodLabel={soncopayMethodLabel(payment.payment_method, soncopayMethods)}
+                checkoutUrl={payment.checkout_url}
+                t={t}
+                onConfirmed={async () => {
+                  setPaymentConfirmed(true)
+                  setStep('success')
+                  try {
+                    await Promise.resolve(onPaymentInitiated?.())
+                  } catch (callbackErr) {
+                    logger.error('onPaymentInitiated error', callbackErr)
+                  }
+                }}
+              />
+              <Button variant="outline" onClick={handleBack} className="w-full">
+                {t('common.back') || 'Back'}
+              </Button>
+            </div>
+          )}
+
           {/* Step 3: SoncoPay hosted checkout */}
-          {step === 'payment' && payment && isSoncoPay(payment) && (
+          {step === 'payment' && payment && isSoncoPay(payment) && !isMobileMoneyMethod(payment.payment_method) && (
             <div className="space-y-4" data-testid="soncopay-payment-step">
               <div className="bg-myhigh5-primary/5 dark:bg-myhigh5-primary/10 rounded-xl p-4 text-center border border-myhigh5-primary/20">
                 <p className="text-sm text-gray-600 dark:text-gray-400 mb-1">
@@ -1166,6 +1209,11 @@ export function PaymentDialog({
                   {statusMessage || paymentStateText('pending')}
                 </p>
               </div>
+              {slowPayment && (
+                <p className="text-xs text-amber-700 dark:text-amber-300" data-testid="payment-slow">
+                  {t('payment.slow') || PAYMENT_SLOW_TEXT}
+                </p>
+              )}
 
               {paymentError && (
                 <div className="flex items-start gap-2 p-3 bg-red-50 dark:bg-red-900/20 rounded-lg">

@@ -22,7 +22,8 @@ import {
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { getEffectiveApiUrl } from '@/lib/config'
-import { isSoncoPay, paymentStateText, safeCheckoutUrl, type PaymentState } from '@/lib/payment-gateway'
+import { isMobileMoneyMethod, isSoncoPay, paymentStateText, safeCheckoutUrl, soncopayMethodLabel, type PaymentState } from '@/lib/payment-gateway'
+import { MobileMoneyPayment } from '@/components/dialogs/mobile-money-payment'
 
 interface ResumePaymentDialogProps {
   open: boolean
@@ -49,6 +50,12 @@ interface PaymentDetails {
   provider?: 'nowpayments' | 'soncopay'
   checkout_url?: string | null
   payment_state?: PaymentState
+  payment_method?: string | null
+}
+
+/** A SoncoPay mobile money payment: its own step (phone approval) polls by itself. */
+function isMobileMoneyPayment(data: PaymentDetails | null | undefined): boolean {
+  return !!data && isSoncoPay(data) && isMobileMoneyMethod(data.payment_method)
 }
 
 export function ResumePaymentDialog({
@@ -70,6 +77,8 @@ export function ResumePaymentDialog({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null)
+  const mobileMoneyRef = useRef(false)
+  const stopPollingRef = useRef<(() => void) | null>(null)
   const POLLING_INTERVAL = 30000
 
   // Reset state when dialog opens or depositId changes
@@ -121,6 +130,10 @@ export function ResumePaymentDialog({
       } else if (isSoncoPay(data)) {
         setPaymentDetails(data)
         setStatusMessage(paymentStateText(data.payment_state))
+        if (isMobileMoneyPayment(data)) {
+          mobileMoneyRef.current = true
+          stopPollingRef.current?.()
+        }
       } else if (!data.pay_address?.trim()) {
         setError(
           t('payment.no_payment_id') ||
@@ -141,7 +154,7 @@ export function ResumePaymentDialog({
 
   // Check payment status
   const checkPaymentStatus = useCallback(async () => {
-    if (!depositId || paymentConfirmed) return
+    if (!depositId || paymentConfirmed || mobileMoneyRef.current) return
 
     setIsCheckingPayment(true)
     try {
@@ -207,6 +220,7 @@ export function ResumePaymentDialog({
       pollingIntervalRef.current = null
     }
   }, [])
+  stopPollingRef.current = stopPolling
 
   useEffect(() => {
     if (open && depositId && !paymentConfirmed) {
@@ -288,7 +302,25 @@ export function ResumePaymentDialog({
           </div>
         )}
 
-        {!isLoading && !error && !paymentConfirmed && paymentDetails && isSoncoPay(paymentDetails) && (
+        {!isLoading && !error && !paymentConfirmed && paymentDetails && isMobileMoneyPayment(paymentDetails) && (
+          <div data-testid="resume-mobile-money">
+            <MobileMoneyPayment
+              depositId={paymentDetails.deposit_id}
+              orderId={paymentDetails.order_id}
+              priceAmount={paymentDetails.price_amount}
+              priceCurrency={paymentDetails.price_currency}
+              methodLabel={soncopayMethodLabel(paymentDetails.payment_method)}
+              checkoutUrl={paymentDetails.checkout_url}
+              t={t}
+              onConfirmed={() => {
+                setPaymentConfirmed(true)
+                setTimeout(() => onPaymentCompleted?.(), 2000)
+              }}
+            />
+          </div>
+        )}
+
+        {!isLoading && !error && !paymentConfirmed && paymentDetails && isSoncoPay(paymentDetails) && !isMobileMoneyPayment(paymentDetails) && (
           <div className="space-y-3 sm:space-y-4" data-testid="resume-soncopay">
             <div className="bg-myhigh5-primary/5 dark:bg-myhigh5-primary/10 rounded-xl p-3 sm:p-4 text-center border border-myhigh5-primary/20">
               <p className="text-xs sm:text-sm text-gray-600 dark:text-gray-400 mb-1">

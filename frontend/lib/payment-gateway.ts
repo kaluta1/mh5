@@ -145,3 +145,81 @@ export function paymentStateText(state: string | null | undefined): string {
 export function isFinalState(state: string | null | undefined): boolean {
   return state === 'paid' || state === 'expired' || state === 'failed' || state === 'refunded'
 }
+
+/**
+ * SoncoPay mobile money (phone approval on MyHigh5's own page). The server reads SoncoPay and reports the
+ * member's step; the browser never decides that a payment succeeded or failed.
+ */
+export type MobileMoneyStage =
+  | 'created' | 'awaiting_phone' | 'initiating' | 'awaiting_authorization' | 'awaiting_customer' | 'declined'
+  | 'processing' | 'pending_verification' | 'successful' | 'failed' | 'expired' | 'cancelled' | 'refunded'
+
+export interface MobileMoneyView {
+  stage: MobileMoneyStage
+  action: string | null
+  phone_masked: string | null
+  pay_amount: string | null
+  pay_currency: string | null
+  operator: string | null
+  operator_url: string | null
+  last_error: string | null
+  expires_at: string | null
+}
+
+const STAGE_TEXT: Record<MobileMoneyStage, string> = {
+  created: 'Preparing your payment',
+  awaiting_phone: 'Enter your mobile money number to receive the payment request',
+  initiating: 'Connecting to your payment provider',
+  awaiting_authorization: 'Check your phone to authorize the payment',
+  awaiting_customer: 'Complete the payment on your operator page',
+  declined: 'The payment request was declined or not completed. Nothing was charged. You can send a new request.',
+  processing: 'Your payment is being processed',
+  pending_verification: 'We are confirming your payment',
+  successful: 'Payment completed successfully',
+  failed: 'The payment could not be completed. Nothing was charged for this order.',
+  expired: 'Your payment request has expired. Start a new payment.',
+  cancelled: 'Your payment request was cancelled.',
+  refunded: 'This payment was refunded.',
+}
+
+export function mobileMoneyStageText(stage: string | null | undefined): string {
+  return STAGE_TEXT[(stage as MobileMoneyStage) in STAGE_TEXT ? (stage as MobileMoneyStage) : 'pending_verification']
+}
+
+/** A step after which nothing more will happen on the phone for this payment. */
+export function isFinalStage(stage: string | null | undefined): boolean {
+  return stage === 'successful' || stage === 'failed' || stage === 'expired' || stage === 'cancelled' ||
+    stage === 'refunded'
+}
+
+export function isMobileMoneyMethod(code: string | null | undefined): boolean {
+  return typeof code === 'string' && /^mm:[a-z0-9_]{1,17}$/.test(code)
+}
+
+/** "UG" -> "Uganda" (the browser's own names; the code itself when the browser has none). */
+export function countryName(code: string): string {
+  try {
+    const names = new Intl.DisplayNames(['en'], { type: 'region' })
+    return names.of(code.toUpperCase()) || code
+  } catch {
+    return code
+  }
+}
+
+/** Status checks while a mobile money request waits: every 5 s at first, then every 15 s, then every 30 s. */
+export function mobileMoneyPollDelay(elapsedMs: number): number {
+  if (elapsedMs < 2 * 60_000) return 5_000
+  if (elapsedMs < 10 * 60_000) return 15_000
+  return 30_000
+}
+
+/** After this long without a final answer the page says so (it keeps the payment, never fails it). */
+export const PAYMENT_SLOW_AFTER_MS = 10 * 60_000
+/** Automatic checks stop after this long; the member can still check by hand, the server keeps reconciling. */
+export const PAYMENT_POLL_STOP_AFTER_MS = 45 * 60_000
+
+export const PAYMENT_SLOW_TEXT =
+  'Your payment has not yet been confirmed. You can check its status again or return later to review the ' +
+  'transaction. Please do not initiate another payment if funds have already been deducted.'
+
+export const MOBILE_MONEY_PIN_NOTICE = 'Never enter your mobile money PIN on MyHigh5. Enter it only on your phone.'
