@@ -277,10 +277,23 @@ describe('SoncoPay USDT on Tron and mobile money', () => {
     const operator = screen.getByTestId('mobile-money-operator') as HTMLSelectElement
     expect(Array.from(operator.options).map((o) => o.value)).toEqual(['', 'mm:orange_ci'])
     fireEvent.change(operator, { target: { value: 'mm:orange_ci' } })
+    expect(Array.from((country as HTMLSelectElement).options).map((o) => o.textContent)).toContain('Benin')
+    const mm = service as Record<string, ReturnType<typeof vi.fn>>
+    mm.getMobileMoneyQuote = vi.fn().mockResolvedValue({
+      deposit_id: 41, order_id: 'mh5-idem-abc', payment_method: 'mm:orange_ci', payment_method_label: 'Orange Money (CI)',
+      price_amount: '5.00', price_currency: 'USD', countries: ['CI'], dial_code: '+225', phone_example: '+225 07 XX XX XX XX',
+      quote: { currency: 'XOF', payer_total: '3100', pay_amount: '3050', operator_fee: '50', operator_fee_percent: '1.5',
+               service_fee: null, expires_at: null } })
     fireEvent.click(screen.getByTestId('mobile-money-pay'))
-    await screen.findByTestId('soncopay-payment-step')
+    // Mobile money gets its own step on MyHigh5: the amount in XOF, a number field, never a crypto address.
+    await screen.findByTestId('mobile-money-step')
     expect(service.createPayment.mock.calls[0][1].payment_method).toBe('mm:orange_ci')
-    expect(screen.getByTestId('soncopay-method')).toHaveTextContent('Orange Money (CI)')
+    expect(screen.getByTestId('mm-method')).toHaveTextContent('Orange Money (CI)')
+    expect(await screen.findByTestId('mm-total')).toHaveTextContent('3,100 XOF')
+    expect(screen.queryByTestId('soncopay-payment-step')).toBeNull()
+    expect(screen.queryByText(/address/i)).toBeNull()
+    expect(screen.getByTestId('mm-pin-notice')).toHaveTextContent('Never enter your mobile money PIN on MyHigh5')
+    delete mm.getMobileMoneyQuote
     delete (service as Record<string, unknown>).getSoncoPayMethods
   })
 

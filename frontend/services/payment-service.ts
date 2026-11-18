@@ -4,7 +4,7 @@
  */
 import { API_URL, getEffectiveApiUrl } from '@/lib/config'
 import { apiErrorText } from '@/lib/financial-eligibility'
-import { CheckoutUnavailableError, parseCheckoutGateway, parseSoncoPayMethods, type CheckoutAvailability, type CheckoutGateway, type PaymentState, type SoncoPayMethod, type SoncoPayMethodOption } from '@/lib/payment-gateway'
+import { CheckoutUnavailableError, parseCheckoutGateway, parseSoncoPayMethods, type CheckoutAvailability, type CheckoutGateway, type PaymentState, type MobileMoneyView, type SoncoPayMethod, type SoncoPayMethodOption } from '@/lib/payment-gateway'
 
 export interface PaymentRecipient {
   username_or_email: string
@@ -65,6 +65,52 @@ export interface PaymentStatusResponse {
   /** SoncoPay only. */
   payment_state?: PaymentState
   expires_at?: string | null
+  payment_method?: SoncoPayMethod | null
+  /** SoncoPay mobile money only: the member's step, read from SoncoPay with this status. */
+  mobile_money?: MobileMoneyView | null
+}
+
+/** SoncoPay's own figure for a mobile money payment (operator fee included); nothing is recalculated here. */
+export interface MobileMoneyQuote {
+  currency: string | null
+  payer_total: string
+  pay_amount: string | null
+  operator_fee: string | null
+  operator_fee_percent: string | null
+  service_fee: string | null
+  expires_at: string | null
+}
+
+export interface MobileMoneyQuoteResponse {
+  deposit_id: number
+  order_id: string
+  payment_method: SoncoPayMethod
+  payment_method_label: string
+  price_amount: string
+  price_currency: string
+  countries: string[]
+  dial_code: string | null
+  phone_example: string | null
+  quote: MobileMoneyQuote | null
+}
+
+export interface MobileMoneyRequestResponse extends PaymentStatusResponse {
+  sent: boolean
+  mobile_money: MobileMoneyView
+}
+
+/** A refusal of the mobile money endpoints: a stable code, a sentence safe to show, maybe a new quote. */
+export class MobileMoneyRequestError extends Error {
+  code: string
+  quote: MobileMoneyQuote | null
+  status: number
+  constructor(message: string, code: string, status: number, quote: MobileMoneyQuote | null = null) {
+    super(message)
+    this.name = 'MobileMoneyRequestError'
+    this.code = code
+    this.status = status
+    this.quote = quote
+  }
 }
 
 class PaymentService {
@@ -204,6 +250,41 @@ class PaymentService {
       throw new Error('Failed to get payment status')
     }
 
+    return response.json()
+  }
+
+  private async mobileMoneyError(response: Response, fallback: string): Promise<MobileMoneyRequestError> {
+    const error = await response.json().catch(() => ({}))
+    const detail = error?.detail && typeof error.detail === 'object' ? error.detail : {}
+    return new MobileMoneyRequestError(
+      apiErrorText(error?.detail, fallback),
+      typeof detail.code === 'string' ? detail.code : 'ERROR',
+      response.status,
+      detail.quote && typeof detail.quote === 'object' ? (detail.quote as MobileMoneyQuote) : null,
+    )
+  }
+
+  /** SoncoPay's figure for this mobile money payment. Sends nothing to the phone. */
+  async getMobileMoneyQuote(token: string, depositId: number): Promise<MobileMoneyQuoteResponse> {
+    const response = await fetch(`${this.getBaseUrl()}/soncopay/${depositId}/mobile-money/quote`, {
+      headers: this.getHeaders(token),
+    })
+    if (!response.ok) throw await this.mobileMoneyError(response, 'The amount could not be loaded.')
+    return response.json()
+  }
+
+  /** Sends ONE approval request to the phone, for the amount the member confirmed. Never a PIN. */
+  async requestMobileMoney(
+    token: string,
+    depositId: number,
+    body: { phone: string; confirmed_total: string; confirmed_currency: string },
+  ): Promise<MobileMoneyRequestResponse> {
+    const response = await fetch(`${this.getBaseUrl()}/soncopay/${depositId}/mobile-money/request`, {
+      method: 'POST',
+      headers: this.getHeaders(token),
+      body: JSON.stringify(body),
+    })
+    if (!response.ok) throw await this.mobileMoneyError(response, 'The payment request could not be sent.')
     return response.json()
   }
 }

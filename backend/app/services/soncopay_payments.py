@@ -546,7 +546,13 @@ async def sync_deposit(db: Session, deposit: Deposit) -> Dict[str, Any]:
     if outcome == "SYNCED":
         db.commit()
     deposit = db.query(Deposit).filter(Deposit.id == deposit_id).one()
-    return status_payload(deposit)
+    payload = status_payload(deposit)
+    if is_mobile_money(deposit_method(deposit)) and outcome == "SYNCED":
+        # Mobile money: the member's step (approve on phone, declined...) read from this same answer.
+        from app.services import soncopay_mobile_money
+
+        payload["mobile_money"] = soncopay_mobile_money.view(payment)
+    return payload
 
 
 async def reconcile_one(db: Session, deposit_id: int) -> str:
