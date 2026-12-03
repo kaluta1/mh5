@@ -834,7 +834,9 @@ def test_d1_click_endpoint_counts_once_and_keeps_the_token_out_of_the_destinatio
     _settings(db, "cpc")
     adv, member = _user(db, "d1e@t.com"), _user(db, "d1f@t.com")
     _fund(db, adv, "10.00")
-    _live(db, adv, "cpc", budget="1.00")
+    c, _ = _live(db, adv, "cpc", budget="1.00")
+    c.end_at = max(c.end_at, datetime.utcnow() + timedelta(days=30))     # served and clicked at the real time
+    db.flush()
     v = dl.viewer_hash_for_user(member.id)
     d = dl.decide(db, page_type="FEED", slot_kind="IN_FEED", slot_key="k", contestant_id=None, viewer=v,
                   now=datetime.utcnow(), allowed_sources={"myhigh5_ads"}, viewer_user_id=member.id)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import io
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -166,6 +166,7 @@ def test_admin_pause_and_resume_are_audited_and_paused_campaigns_do_not_serve(wo
     adv, admin = _user(db, "pr@t.com"), _user(db, "pr-adm@t.com")
     _fund(db, adv, "20.00")
     c = _campaign(db, adv, budget="10.00")
+    c.end_at = max(c.end_at, datetime.utcnow() + timedelta(days=30))     # resume checks the real clock
     camp.set_paused(db, admin, c, paused=True)
     d = dl.decide(db, page_type="FEED", slot_kind="IN_FEED", slot_key="k", contestant_id=None, viewer="v", now=T0,
                   allowed_sources={"myhigh5_ads"})

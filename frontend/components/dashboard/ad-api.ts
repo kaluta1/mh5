@@ -2,6 +2,28 @@ import api from '@/lib/api'
 
 export type Json = Record<string, any>
 
+/** Machine-readable error code of an advertising API error (e.g. EDIT_CONFLICT), if any. */
+export function errorCode(e: unknown): string | null {
+  const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+  return detail && typeof detail === 'object' ? String((detail as Json).code || '') || null : null
+}
+
+/** True when the request never got an answer (offline, DNS, timeout): worth retrying as is. */
+export function isNetworkError(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false
+  const r = e as { response?: { status?: number }; code?: string; message?: string }
+  if (r.response && typeof r.response.status === 'number' && r.response.status > 0) return r.response.status >= 502
+  return true
+}
+
+/** A random key for idempotent creates (letters, digits, dash: what the server accepts). */
+export function newClientKey(prefix = 'k'): string {
+  const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+  return `${prefix}-${rand}`.slice(0, 64)
+}
+
 export function errorDetail(e: unknown): string {
   if (e && typeof e === 'object' && 'response' in e) {
     const detail = (e as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
@@ -10,7 +32,7 @@ export function errorDetail(e: unknown): string {
   return e instanceof Error ? e.message : 'Request failed'
 }
 
-export async function call(method: 'get' | 'post' | 'patch', url: string, body?: unknown, extra?: Json) {
+export async function call(method: 'get' | 'post' | 'patch' | 'delete', url: string, body?: unknown, extra?: Json) {
   const res = await api.request({ method, url: `/api/v1/advertising${url}`, data: body, ...(extra || {}) })
   if (res.status >= 400) throw { response: res }
   return res.data

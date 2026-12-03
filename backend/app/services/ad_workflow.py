@@ -157,6 +157,8 @@ def create_creative(db: Session, campaign: AdvCampaign, data: dict, *, actor_id:
                      destination_url=fields.pop("destination_url", None) or "", **fields)
     db.add(cr)
     db.flush()
+    if data.get("client_key"):
+        cr.client_key = data["client_key"]
     if not draft:
         _to_review(cr)
     _audit(db, cr, actor_id, "CREATE", {"status": cr.review_status})
@@ -169,6 +171,23 @@ def _to_review(cr: AdvCreative) -> None:
     if missing:
         raise AdError("CREATIVE_INCOMPLETE", f"Complete the creative before review: {', '.join(missing)}", 400)
     cr.review_status, cr.reviewed_at, cr.reviewed_by_user_id = "PENDING", None, None
+    _pre_review(cr)
+
+
+def _pre_review(cr: AdvCreative, *, check_image: bool = True) -> None:
+    """Automated pre-review findings for the administrator (never an approval; see ad_finalize)."""
+    from app.services import ad_finalize
+
+    previous = cr.auto_review or {}
+    if not check_image and previous.get("checks"):
+        kept = [c for c in previous["checks"] if c.get("check") in ("IMAGE", "IMAGE_MODERATION")]
+        fresh = ad_finalize.auto_review(cr, check_image=False)
+        fresh["checks"] += kept
+        states = {c["result"] for c in fresh["checks"]}
+        fresh["status"] = "FLAGGED" if "FLAG" in states else "MANUAL_ONLY" if "UNAVAILABLE" in states else "CLEAR"
+        cr.auto_review = fresh
+        return
+    cr.auto_review = ad_finalize.auto_review(cr, check_image=check_image)
 
 
 def _audit(db: Session, cr: AdvCreative, actor_id: Optional[int], action: str, new: dict) -> None:
@@ -217,15 +236,18 @@ def edit_creative(db: Session, campaign: AdvCampaign, cr: AdvCreative, data: dic
         target = _revision_of(db, cr)
         for k, v in changed.items():
             setattr(target, k, v)
+        target.edit_version = int(target.edit_version or 0) + 1
         _audit(db, target, actor_id, "REVISION", {"supersedes": cr.id, "fields": ",".join(sorted(changed))})
         db.flush()
         return target
     for k, v in changed.items():
         setattr(cr, k, v)
+    cr.edit_version = int(cr.edit_version or 0) + 1
     if cr.review_status == "REJECTED":
         cr.review_status = "DRAFT"
     if cr.review_status == "PENDING":
         cr.reviewed_at, cr.reviewed_by_user_id = None, None
+        _pre_review(cr, check_image="image_url" in changed)
     _audit(db, cr, actor_id, "EDIT", {"fields": ",".join(sorted(changed))})
     db.flush()
     return cr
@@ -285,10 +307,12 @@ def attach_media(db: Session, campaign: AdvCampaign, cr: AdvCreative, *, actor_i
         raise AdError("CREATIVE_ARCHIVED", "This version was replaced by a newer approved version")
     for k, v in media.items():
         setattr(cr, k, v)
+    cr.edit_version = int(cr.edit_version or 0) + 1
     if cr.review_status == "REJECTED":
         cr.review_status = "DRAFT"
     if cr.review_status == "PENDING":
         cr.reviewed_at, cr.reviewed_by_user_id = None, None
+        _pre_review(cr)
     _audit(db, cr, actor_id, "MEDIA", {k: v for k, v in media.items() if not k.endswith("_url")})
     db.flush()
     return cr
@@ -331,6 +355,7 @@ def creative_view(db: Session, cr: AdvCreative) -> dict:
         "compatibility": image_compatibility(cr.image_width, cr.image_height, cr.image_mime, cr.image_bytes)
         if cr.image_width else None,
         "limits": {"headline": HEADLINE_MAX, "description": DESCRIPTION_MAX, "display_name": DISPLAY_NAME_MAX},
+        "edit_version": int(cr.edit_version or 0), "auto_review": cr.auto_review,
     })
     return out
 
@@ -603,10 +628,19 @@ def campaign_view(db: Session, c: AdvCampaign, cfg=None, *, detail: bool = True)
     """campaign_report plus the workflow fields."""
     from app.services import ad_packages as pk
 
+    from app.services import ad_finalize
+
     cfg = cfg or camp.get_settings(db)
     out = camp.campaign_report(db, c, detail=detail)
     t = c.targeting or {}
-    out.update({"display_status": display_status(c), "schedule": schedule_view(c),
+    valid, clicks, spent = int(out.get("valid_impressions") or 0), int(out.get("clicks") or 0), Decimal(out["spent"])
+    out.update({"edit_version": int(c.edit_version or 0), "objective": c.objective,
+                "ctr_percent": str((Decimal(clicks) * 100 / valid).quantize(Decimal("0.01"))) if valid else None,
+                "avg_cost_per_click": str((spent / clicks).quantize(Decimal("0.0001"))) if clicks and spent else None,
+                "effective_cpm": str((spent * 1000 / valid).quantize(Decimal("0.0001"))) if valid and spent else None,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "updated_at": c.updated_at.isoformat() if c.updated_at else None})
+    out.update({"display_status": ad_finalize.display_status(db, c), "schedule": schedule_view(c),
                 "targeting": {"countries_mode": _mode(t.get("countries_mode"), t.get("countries") or []),
                               "countries": t.get("countries") or [],
                               "page_types_mode": _mode(t.get("page_types_mode"), t.get("page_types") or []),

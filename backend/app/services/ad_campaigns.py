@@ -632,8 +632,9 @@ def update_campaign(db: Session, advertiser, campaign: AdvCampaign, changes: dic
     if campaign.status not in EDITABLE_STATUSES:
         raise AdError("INVALID_STATE", "Only a draft campaign or one with requested changes can be edited")
     cfg = get_settings(db)
-    changes = {k: v for k, v in (changes or {}).items() if v is not None}
-    if campaign.status != "DRAFT" and ("budget" in changes or "daily_cap" in changes):
+    clear = set((changes or {}).get("clear") or ()) & {"daily_cap", "end_at"}
+    changes = {k: v for k, v in (changes or {}).items() if v is not None and k != "clear"}
+    if campaign.status != "DRAFT" and ("budget" in changes or "daily_cap" in changes or "daily_cap" in clear):
         raise AdError("BUDGET_LOCKED", "The budget is already in the campaign; cancel it to change the budget")
     from app.services import ad_packages as pk
 
@@ -641,7 +642,7 @@ def update_campaign(db: Session, advertiser, campaign: AdvCampaign, changes: dic
     if pkg.booking and any(k in changes for k in ("budget", "daily_cap", "start_at", "end_at")):
         raise AdError("BOOKING_FIXED", "Booked days fix the budget and dates; cancel the draft to book other days")
     budget = money(changes.get("budget", campaign.budget_total))
-    cap = changes.get("daily_cap", campaign.daily_cap)
+    cap = None if "daily_cap" in clear else changes.get("daily_cap", campaign.daily_cap)
     cap = money(cap) if cap not in (None, "") else None
     from app.services import ad_workflow as wf
 
@@ -651,6 +652,8 @@ def update_campaign(db: Session, advertiser, campaign: AdvCampaign, changes: dic
     if "timezone" in changes:
         campaign.timezone = wf.check_timezone(changes["timezone"])
     start_at, end_at = changes.get("start_at", campaign.start_at), changes.get("end_at", campaign.end_at)
+    if "end_at" in clear:
+        end_at = None
     if changes.get("start_after_approval"):
         start_at = None
     placements = list(changes.get("placements", campaign.placements) or [])
@@ -661,9 +664,15 @@ def update_campaign(db: Session, advertiser, campaign: AdvCampaign, changes: dic
                     complete=campaign.status != "DRAFT")
     if "name" in changes:
         campaign.name = str(changes["name"]).strip()[:160] or campaign.name
+    if "objective" in changes:
+        from app.services.ad_finalize import check_objective
+
+        campaign.objective = check_objective(changes["objective"])
+    campaign.edit_version = int(campaign.edit_version or 0) + 1
     campaign.budget_total, campaign.daily_cap = budget, cap
     campaign.start_at, campaign.end_at, campaign.placements, campaign.targeting = start_at, end_at, placements, targeting
-    _audit(db, advertiser.id, campaign, "UPDATE", {k: changes[k] for k in sorted(changes)})
+    _audit(db, advertiser.id, campaign, "UPDATE", {**{k: changes[k] for k in sorted(changes)},
+                                                   **({"cleared": ",".join(sorted(clear))} if clear else {})})
     db.flush()
     return campaign
 
@@ -680,6 +689,8 @@ def cancel_campaign(db: Session, advertiser, campaign: AdvCampaign) -> AdvCampai
     db.flush()
     settle_campaign(db, campaign, reason="CANCELLED")
     db.flush()
+    if _funding_state(db, campaign) != "NOT_FUNDED":
+        notify(db, campaign, "CANCELLED")          # a never-funded draft needs no email
     return campaign
 
 

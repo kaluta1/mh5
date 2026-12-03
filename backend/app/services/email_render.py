@@ -394,6 +394,12 @@ _ADVERTISING_TEXT = {
         "Your campaign \"{campaign}\" has ended. Any unspent budget returns to your advertiser credit."]),
     "BUDGET_EXHAUSTED": ("Campaign budget used", [
         "Your campaign \"{campaign}\" has used its budget and stopped serving."]),
+    "BUDGET_LOW": ("Campaign budget almost used", [
+        "Your campaign \"{campaign}\" has used at least 80% of its budget. It stops serving automatically when "
+        "the budget is used; it is never charged beyond its budget."]),
+    "CANCELLED": ("Campaign cancelled", [
+        "Your campaign \"{campaign}\" was cancelled before it served. Any budget reserved for it is back in your "
+        "advertiser credit."]),
     "SHARE_RELEASED": ("Advertising revenue share released", [
         "Your {role_text} advertising revenue share of ${amount} for {period} was finalized and released. "
         "Payout rules (verified identity, approved payout wallet, minimum amount) apply."]),

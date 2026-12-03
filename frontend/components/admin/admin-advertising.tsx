@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import api from '@/lib/api'
 import { AdPreview } from '@/components/dashboard/advertiser-dashboard'
 
@@ -94,12 +94,20 @@ export default function AdminAdvertising() {
   const note = (key: string) => (notes[key] || '').trim()
   const setNote = (key: string, value: string) => setNotes((n) => ({ ...n, [key]: value }))
   const [issues, setIssues] = useState<Record<string, string[]>>({})
+  const [filter, setFilter] = useState({ q: '', status: '', needs_review: false })
+  const filterRef = useRef(filter)
+  filterRef.current = filter
   const picked = (key: string) => issues[key] || []
   const issueBody = (key: string) => picked(key).map((category) => ({ category, note: note(key) }))
 
   const load = useCallback(async () => {
     try {
-      const [o, c, g, r, s] = await Promise.all([call('get', '/overview'), call('get', '/campaigns'), call('get', '/origins'),
+      const f = filterRef.current
+      const q = new URLSearchParams()
+      if (f.q.trim()) q.set('q', f.q.trim())
+      if (f.status) q.set('status', f.status)
+      if (f.needs_review) q.set('needs_review', 'true')
+      const [o, c, g, r, s] = await Promise.all([call('get', '/overview'), call('get', `/campaigns${q.toString() ? `?${q}` : ''}`), call('get', '/origins'),
         call('get', '/reconciliation'), call('get', '/suspicious')])
       setOverview(o)
       setCampaigns(c.campaigns || [])
@@ -175,6 +183,21 @@ export default function AdminAdvertising() {
       </Section>
 
       <Section title="Campaigns" testId="adv-campaigns">
+        <form className="flex flex-wrap items-end gap-2 text-xs" onSubmit={(e) => { e.preventDefault(); load() }}>
+          <label>Search (name, campaign # or advertiser #)
+            <input value={filter.q} onChange={(e) => setFilter({ ...filter, q: e.target.value })} aria-label="Search campaigns"
+              className="ml-1 rounded border px-2 py-1 dark:bg-gray-900" /></label>
+          <label>Status
+            <select value={filter.status} onChange={(e) => setFilter({ ...filter, status: e.target.value })} aria-label="Status filter"
+              className="ml-1 rounded border px-2 py-1 dark:bg-gray-900">
+              <option value="">All</option>
+              {['DRAFT', 'PENDING_REVIEW', 'CHANGES_REQUESTED', 'ACTIVE', 'PAUSED', 'COMPLETED', 'REJECTED', 'CANCELLED']
+                .map((st) => <option key={st} value={st}>{st}</option>)}
+            </select></label>
+          <label className="flex items-center gap-1"><input type="checkbox" checked={filter.needs_review}
+            onChange={(e) => setFilter({ ...filter, needs_review: e.target.checked })} />Needs review</label>
+          <button type="submit" className="rounded border px-2 py-1">Apply</button>
+        </form>
         {campaigns.length === 0 ? <p className="text-sm text-gray-500">No campaigns.</p> : null}
         {campaigns.map((c) => (
           <div key={c.id} data-testid={`adv-campaign-${c.id}`} className="space-y-2 rounded border border-gray-200 p-3 text-sm dark:border-gray-700">
@@ -196,6 +219,16 @@ export default function AdminAdvertising() {
                   {cr.image ? ` · image ${cr.image.mime} ${cr.image.width}×${cr.image.height}` : ''}
                   {cr.video ? ` · video ${cr.video.width}×${cr.video.height}, ${Math.round((cr.video.duration_ms || 0) / 1000)} s` : ''}</p>
                 <AdPreview creative={cr} placements={c.placements} />
+                {cr.auto_review ? (
+                  <div data-testid={`auto-review-${cr.id}`} className={`rounded p-2 text-xs ${cr.auto_review.status === 'FLAGGED'
+                    ? 'bg-red-50 text-red-800 dark:bg-red-950/30 dark:text-red-200' : cr.auto_review.status === 'MANUAL_ONLY'
+                      ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:text-amber-200' : 'bg-green-50 text-green-800 dark:bg-green-950/30 dark:text-green-200'}`}>
+                    <p className="font-medium">Automated pre-review: {cr.auto_review.status === 'FLAGGED' ? 'needs attention'
+                      : cr.auto_review.status === 'MANUAL_ONLY' ? 'some checks could not run — review manually' : 'no problems found'} (never an approval)</p>
+                    <ul className="list-disc pl-5">{(cr.auto_review.checks || []).filter((x: Json) => x.result !== 'PASS')
+                      .map((x: Json, n: number) => <li key={n}>{x.check}: {x.detail}</li>)}</ul>
+                  </div>
+                ) : null}
                 {cr.review_status === 'PENDING' ? (
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <button className="rounded bg-green-600 px-2 py-0.5 text-white"

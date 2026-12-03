@@ -84,6 +84,7 @@ class AdvCampaign(Base):
         CheckConstraint("spent >= 0 AND reserved >= 0 AND spent + reserved <= budget_total",
                         name="ck_adv_campaign_budget"),
         Index("ix_adv_campaign_status", "status"),
+        Index("ux_adv_campaign_client_key", "advertiser_user_id", "client_key", unique=True),
     )
     advertiser_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -112,6 +113,11 @@ class AdvCampaign(Base):
     # reviewer's structured issues [{"category": COPY|MEDIA|DESTINATION|PLACEMENT, "note": ...}].
     timezone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     review_issues: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    # Finalization (c7e9a1b3d5f8): the browser's draft key (a retried create returns the same draft),
+    # optimistic-concurrency counter for autosave, informational objective (no billing effect).
+    client_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    edit_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    objective: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
 
 
 class AdvCampaignDay(Base):
@@ -143,6 +149,7 @@ class AdvCreative(Base):
         CheckConstraint("review_status IN ('DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'ARCHIVED')",
                         name="ck_adv_creative_review"),
         Index("ix_adv_creative_supersedes", "supersedes_creative_id"),
+        Index("ux_adv_creative_client_key", "campaign_id", "client_key", unique=True),
     )
     campaign_id: Mapped[int] = mapped_column(Integer, ForeignKey("adv_campaigns.id"), nullable=False)
     headline: Mapped[Optional[str]] = mapped_column(String(90), nullable=True)      # NULL only in a draft
@@ -174,6 +181,30 @@ class AdvCreative(Base):
     # A revision of an APPROVED creative: the approved one keeps serving until this one is approved.
     supersedes_creative_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("adv_creatives.id"),
                                                                    nullable=True)
+    # Finalization (c7e9a1b3d5f8): idempotent create key, autosave version, automated pre-review findings
+    # ({"status": CLEAR|FLAGGED|MANUAL_ONLY, "checks": [...]}) for the administrator; never an approval.
+    client_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    edit_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    auto_review: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+
+class AdvMediaUpload(Base):
+    """Every advertising file stored (c7e9a1b3d5f8). released_at = no longer the creative's current media
+    (replaced or removed); the cleanup deletes the file only when no creative references its URL."""
+    __tablename__ = "adv_media_uploads"
+    __table_args__ = (
+        CheckConstraint("kind IN ('IMAGE', 'VIDEO', 'POSTER')", name="ck_adv_media_kind"),
+        Index("ix_adv_media_released", "released_at", "deleted_at"),
+        Index("ix_adv_media_url", "url"),
+    )
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    campaign_id: Mapped[int] = mapped_column(Integer, ForeignKey("adv_campaigns.id"), nullable=False)
+    creative_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("adv_creatives.id"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    url: Mapped[str] = mapped_column(String(500), nullable=False)
+    bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    released_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class AdvEntryOrigin(Base):

@@ -3,13 +3,16 @@ earnings (members) and administration (manage_advertising permission; changes al
 password)."""
 from __future__ import annotations
 
+import io
 from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api import deps
 from app.core.client_ip import client_ip
@@ -19,6 +22,7 @@ from app.models.advertising_v2 import (AdvAdsenseBucket, AdvAdsenseImport, AdvAd
                                        AdvImpressionEvent)
 from app.models.user import User
 from app.services import ad_attribution, ad_campaigns as camp, ad_delivery, ad_revenue_sharing as sharing
+from app.services import ad_finalize as fin
 from app.services import ad_workflow as wf
 from app.services import payment_config
 from app.services.financial_integrity import FinancialIntegrityError
@@ -71,6 +75,13 @@ def decide(body: DecideRequest, request: Request, response: Response, db: Sessio
     if not allowed:
         return {"fill": False, "reason": "NOT_ELIGIBLE"}
     country = (request.headers.get("cf-ipcountry") or request.headers.get("x-country") or "").strip()[:2] or None
+    if country is None and current_user is not None and current_user.country_id:
+        # No geo header reaches the server (no CDN in front): a signed-in member's profile country is used, so
+        # country-targeted campaigns can serve. Anonymous visitors still see only all-country campaigns.
+        from app.models.geography import Country
+
+        code = db.query(Country.code).filter(Country.id == current_user.country_id).scalar()
+        country = str(code).upper() if code and len(str(code)) == 2 else None
     result = ad_delivery.decide(db, page_type=body.page_type, slot_kind=body.slot_kind, slot_key=body.slot_key,
                                 contestant_id=body.contestant_id, viewer=_viewer(request, current_user),
                                 country=country, allowed_sources=allowed,
@@ -168,6 +179,9 @@ class CampaignCreate(BaseModel):
     unit_rate: Optional[Decimal] = Field(default=None, gt=0, max_digits=18, decimal_places=6)
     city_id: Optional[int] = None
     booked_days: List[date] = []
+    # Finalization: the browser's draft key (a retried create returns the same draft) and the objective.
+    client_key: Optional[str] = Field(default=None, max_length=64)
+    objective: Optional[str] = Field(default=None, max_length=30)
 
 
 class CampaignUpdate(BaseModel):
@@ -183,6 +197,11 @@ class CampaignUpdate(BaseModel):
     page_types_mode: Optional[Literal["ALL", "LIST"]] = None
     timezone: Optional[str] = Field(default=None, max_length=64)
     start_after_approval: Optional[bool] = None
+    objective: Optional[str] = Field(default=None, max_length=30)
+    # Values to remove (a null field means "unchanged"): the daily limit and the end date.
+    clear: List[Literal["daily_cap", "end_at"]] = []
+    # Autosave: the edit_version the browser last saw; an older one is refused (EDIT_CONFLICT).
+    expected_version: Optional[int] = Field(default=None, ge=0)
 
 
 class CreativeCreate(BaseModel):
@@ -196,9 +215,11 @@ class CreativeCreate(BaseModel):
     image_url: Optional[str] = Field(default=None, max_length=500)
     destination_url: Optional[str] = Field(default=None, max_length=500)
     submit_for_review: bool = False
+    client_key: Optional[str] = Field(default=None, max_length=64)
 
 
 class CreativeUpdate(BaseModel):
+    expected_version: Optional[int] = Field(default=None, ge=0)
     headline: Optional[str] = Field(default=None, max_length=200)
     body: Optional[str] = Field(default=None, max_length=500)
     description: Optional[str] = Field(default=None, max_length=500)
@@ -211,6 +232,8 @@ class CreativeUpdate(BaseModel):
 def _creative_data(body) -> dict:
     data = body.model_dump(exclude_unset=True)
     data.pop("submit_for_review", None)
+    data.pop("expected_version", None)
+    data.pop("client_key", None)
     if "description" in data:
         data["body"] = data.pop("description")
     return data
@@ -237,8 +260,9 @@ def advertiser_overview(db: Session = Depends(deps.get_db), user: User = Depends
     campaigns = (db.query(AdvCampaign).filter(AdvCampaign.advertiser_user_id == user.id)
                  .order_by(AdvCampaign.id.desc()).all())
     reports = [wf.campaign_view(db, c, cfg) for c in campaigns]
-    in_campaigns = sum((Decimal(r["remaining_budget"]) for r in reports
-                        if r["status"] not in ("COMPLETED", "REJECTED")), Decimal("0.00"))
+    # Only budgets actually moved from credit into a campaign and not yet returned (a draft reserves nothing).
+    in_campaigns = sum((Decimal(r["remaining_budget"]) for r in reports if r.get("funding") == "FUNDED"),
+                       Decimal("0.00"))
     packages = camp.packages(db)
     db.rollback()
     camp.discard_pending(db)
@@ -253,8 +277,19 @@ def advertiser_overview(db: Session = Depends(deps.get_db), user: User = Depends
 
 
 @member_router.post("/advertiser/campaigns")
-def create_campaign(body: CampaignCreate, db: Session = Depends(deps.get_db),
+def create_campaign(body: CampaignCreate, response: Response, db: Session = Depends(deps.get_db),
                     user: User = Depends(deps.get_current_active_user)):
+    try:
+        key = fin.check_client_key(body.client_key)
+        objective = fin.check_objective(body.objective)
+    except camp.AdError as exc:
+        raise _err(exc) from None
+    existing = fin.existing_campaign(db, user.id, key)
+    if existing is not None:                      # a retried create: the draft already exists
+        response.status_code = 200
+        return wf.campaign_view(db, existing)
+    if _is_rate_limited(f"ad-campaign-create:{user.id}", 30, 3600):
+        raise HTTPException(status_code=429, detail={"code": "RATE_LIMITED", "message": "Too many new campaigns; try again later"})
     try:
         targeting = {"countries": body.countries, "page_types": body.page_types}
         if body.countries_mode:
@@ -269,10 +304,20 @@ def create_campaign(body: CampaignCreate, db: Session = Depends(deps.get_db),
                                  package=body.package, unit_rate=body.unit_rate,
                                  bookings={"city_id": body.city_id, "days": body.booked_days}
                                  if body.city_id or body.booked_days else None)
+        c.client_key, c.objective = key, objective
+        db.flush()
     except camp.AdError as exc:
         db.rollback()
         camp.discard_pending(db)
         raise _err(exc) from None
+    except IntegrityError:
+        db.rollback()                             # a concurrent create with the same key won the race
+        camp.discard_pending(db)
+        existing = fin.existing_campaign(db, user.id, key)
+        if existing is None:
+            raise
+        response.status_code = 200
+        return wf.campaign_view(db, existing)
     db.commit()
     camp.send_pending(db)
     return wf.campaign_view(db, c)
@@ -309,6 +354,10 @@ def update_campaign(campaign_id: int, body: CampaignUpdate, db: Session = Depend
                     user: User = Depends(deps.get_current_active_user)):
     c = _own_campaign(db, user, campaign_id, lock=True)
     changes = body.model_dump(exclude_unset=True)
+    try:
+        fin.check_version(c, changes.pop("expected_version", None))
+    except camp.AdError as exc:
+        raise _err(exc) from None
     for key in ("start_at", "end_at"):
         if changes.get(key) is not None:
             changes[key] = _times(changes.get("timezone"), c.timezone, changes[key])
@@ -338,17 +387,33 @@ async def upload_creative_image(campaign_id: int, creative_id: int, request: Req
     cr = db.query(AdvCreative).filter(AdvCreative.id == creative_id, AdvCreative.campaign_id == c.id).first()
     if cr is None:
         raise HTTPException(status_code=404, detail="Creative not found")
-    content = await file.read(camp.CREATIVE_IMAGE_MAX_BYTES + 1)
+    content = await file.read(fin.UPLOAD_MAX_BYTES + 1)
+    if len(content) > fin.UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail={"code": "IMAGE_TOO_LARGE",
+                                                     "message": "The image is larger than 8 MB"})
     try:
         meta = validate_media_content(file.filename or "", file.content_type or "", content)
+        if meta.get("content_type") not in camp.CREATIVE_IMAGE_TYPES:
+            raise camp.AdError("INVALID_IMAGE", "Use a JPG, PNG or WebP image", 400)
+        # Resize / re-compress on the server (aspect ratio kept, never upscaled), then the advertising limits.
+        content, dims = await run_in_threadpool(fin.normalize_image, content, meta["content_type"],
+                                                camp.CREATIVE_IMAGE_MAX_BYTES)
+        meta = {**meta, "file_size": len(content), "width": dims["width"], "height": dims["height"]}
+        if dims["content_type"] != meta["content_type"]:          # an oversized PNG stored as WebP
+            meta = {**meta, "content_type": dims["content_type"], "extension": ".webp"}
         camp.check_creative_image(meta)
     except camp.AdError as exc:
         raise _err(exc) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE", "message": str(exc)}) from None
-    await file.seek(0)
-    stored = await store_media(file, user.id)
-    meta = stored.get("metadata") or {}
+    except Exception:  # noqa: BLE001 - an unreadable image is the advertiser's file, not a server error
+        raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE",
+                                                     "message": "The image could not be read"}) from None
+    from starlette.datastructures import Headers
+
+    stored = await store_media(UploadFile(file=io.BytesIO(content), filename=f"ad{meta['extension']}",
+                                          headers=Headers({"content-type": meta["content_type"]})), user.id)
+    meta = {**meta, **(stored.get("metadata") or {})}
     poster = request.query_params.get("as") == "poster"
     try:
         if poster:
@@ -357,6 +422,8 @@ async def upload_creative_image(campaign_id: int, creative_id: int, request: Req
             cr = wf.attach_media(db, c, cr, actor_id=user.id, image_url=stored["url"],
                                  image_mime=meta.get("content_type"), image_bytes=meta.get("file_size"),
                                  image_width=meta.get("width"), image_height=meta.get("height"))
+        fin.record_upload(db, user_id=user.id, campaign_id=c.id, creative=cr, kind="POSTER" if poster else "IMAGE",
+                          url=stored["url"], size=meta.get("file_size"))
     except camp.AdError as exc:
         db.rollback()
         raise _err(exc) from None
@@ -394,6 +461,8 @@ async def upload_creative_video(campaign_id: int, creative_id: int, file: Upload
         cr = wf.attach_media(db, c, cr, actor_id=user.id, creative_format="VIDEO", video_url=stored["url"],
                              video_mime=info.mime, video_bytes=info.size, video_duration_ms=info.duration_ms,
                              video_width=info.width, video_height=info.height)
+        fin.record_upload(db, user_id=user.id, campaign_id=c.id, creative=cr, kind="VIDEO", url=stored["url"],
+                          size=info.size)
     except camp.AdError as exc:
         db.rollback()
         raise _err(exc) from None
@@ -411,6 +480,7 @@ def edit_creative(campaign_id: int, creative_id: int, body: CreativeUpdate, db: 
     if cr is None:
         raise HTTPException(status_code=404, detail="Creative not found")
     try:
+        fin.check_version(cr, body.expected_version)
         cr = wf.edit_creative(db, c, cr, _creative_data(body), actor_id=user.id)
     except camp.AdError as exc:
         db.rollback()
@@ -444,6 +514,27 @@ def campaign_daily_report(campaign_id: int, days: int = 31, db: Session = Depend
     return out
 
 
+def _country_groups(db: Session) -> list:
+    """Continents and regions of the MyHigh5 geography with their two-letter country codes (the advertiser
+    picks a whole continent or region; targeting itself stays a country list)."""
+    from app.models.geography import Continent, Country, Region
+
+    rows = (db.query(Continent.name, Region.name, Country.code)
+            .join(Region, Region.continent_id == Continent.id).join(Country, Country.region_id == Region.id)
+            .filter(Country.code.isnot(None)).all())
+    groups: dict = {}
+    for continent, region, code in rows:
+        code = str(code or "").upper()
+        if len(code) != 2:
+            continue
+        cont = groups.setdefault(continent, {"name": continent, "countries": set(), "regions": {}})
+        cont["countries"].add(code)
+        cont["regions"].setdefault(region, set()).add(code)
+    return [{"name": g["name"], "countries": sorted(g["countries"]),
+             "regions": [{"name": r, "countries": sorted(cs)} for r, cs in sorted(g["regions"].items())]}
+            for g in sorted(groups.values(), key=lambda x: x["name"])]
+
+
 @member_router.get("/advertiser/catalog")
 def advertiser_catalog(db: Session = Depends(deps.get_db), user: User = Depends(deps.get_current_active_user)):
     """Everything the campaign form needs: packages (price, unit, billable event, minimum, media,
@@ -465,6 +556,10 @@ def advertiser_catalog(db: Session = Depends(deps.get_db), user: User = Depends(
            "limits": {"headline": wf.HEADLINE_MAX, "description": wf.DESCRIPTION_MAX,
                       "display_name": wf.DISPLAY_NAME_MAX},
            "budget": wf.budget_summary(db, user.id),
+           "objectives": [{"code": k, "label": v} for k, v in fin.OBJECTIVES.items()],
+           "country_groups": _country_groups(db),
+           "upload_rules": {"max_bytes": fin.UPLOAD_MAX_BYTES, "stored_max_side": fin.IMAGE_MAX_SIDE,
+                            "min_side": camp.CREATIVE_MIN_SIDE, "types": list(camp.CREATIVE_IMAGE_TYPES)},
            "launch": "Delivery starts automatically once MyHigh5 approves the campaign (at its start time, or at "
                      "approval when no start time is set). Times are stored in UTC."}
     db.rollback()
@@ -485,16 +580,114 @@ def advertiser_package_estimate(package: str, budget: Decimal, rate: Optional[De
     return out
 
 
+@member_router.get("/advertiser/campaigns/{campaign_id}")
+def get_campaign(campaign_id: int, db: Session = Depends(deps.get_db),
+                 user: User = Depends(deps.get_current_active_user)):
+    """One campaign with its creatives (resume a draft on any device). Owner only."""
+    c = _own_campaign(db, user, campaign_id)
+    out = wf.campaign_view(db, c)
+    db.rollback()
+    camp.discard_pending(db)
+    return out
+
+
+@member_router.delete("/advertiser/campaigns/{campaign_id}/creatives/{creative_id}/image")
+def remove_creative_image(campaign_id: int, creative_id: int, expected_version: Optional[int] = None,
+                          db: Session = Depends(deps.get_db), user: User = Depends(deps.get_current_active_user)):
+    """Remove the image of a creative that is not approved yet (an approved one keeps serving: upload a
+    replacement instead, which opens a revision)."""
+    c = _own_campaign(db, user, campaign_id)
+    cr = db.query(AdvCreative).filter(AdvCreative.id == creative_id, AdvCreative.campaign_id == c.id).first()
+    if cr is None:
+        raise HTTPException(status_code=404, detail="Creative not found")
+    try:
+        fin.check_version(cr, expected_version)
+        if cr.review_status not in ("DRAFT", "REJECTED", "PENDING"):
+            raise camp.AdError("INVALID_STATE", "An approved image cannot be removed; upload a replacement instead")
+        if c.status not in wf.OPEN_FOR_CREATIVES:
+            raise camp.AdError("CAMPAIGN_CLOSED", "The campaign is closed")
+        if cr.image_url:
+            fin.release_media(db, cr, "IMAGE")
+            cr = wf.attach_media(db, c, cr, actor_id=user.id, image_url=None, image_mime=None, image_bytes=None,
+                                 image_width=None, image_height=None)
+    except camp.AdError as exc:
+        db.rollback()
+        raise _err(exc) from None
+    db.commit()
+    return wf.creative_view(db, cr)
+
+
+class DuplicateBody(BaseModel):
+    client_key: Optional[str] = Field(default=None, max_length=64)
+
+
+@member_router.post("/advertiser/campaigns/{campaign_id}/duplicate")
+def duplicate_campaign(campaign_id: int, body: DuplicateBody, db: Session = Depends(deps.get_db),
+                       user: User = Depends(deps.get_current_active_user)):
+    """A new draft from one of the advertiser's campaigns (settings + current creative). No money moves."""
+    src = _own_campaign(db, user, campaign_id)
+    try:
+        copy = fin.duplicate_campaign(db, user, src, client_key=fin.check_client_key(body.client_key))
+    except camp.AdError as exc:
+        db.rollback()
+        raise _err(exc) from None
+    db.commit()
+    return wf.campaign_view(db, copy)
+
+
+@member_router.get("/advertiser/campaigns/{campaign_id}/report.csv")
+def campaign_report_csv(campaign_id: int, date_from: Optional[date] = None, date_to: Optional[date] = None,
+                        db: Session = Depends(deps.get_db), user: User = Depends(deps.get_current_active_user)):
+    """The daily report as CSV (UTC days; recorded data only). Owner only."""
+    import csv
+
+    c = _own_campaign(db, user, campaign_id)
+    report = wf.daily_report(db, c, days=92)
+    db.rollback()
+
+    def keep(day: Optional[str]) -> bool:
+        if not day:
+            return False
+        d = date.fromisoformat(day)
+        return (date_from is None or d >= date_from) and (date_to is None or d <= date_to)
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["day_utc", "creative_id", "placement", "billing_metric", "events", "charged_usd"])
+    for a in report["activity"]:
+        if keep(a["day"]):
+            w.writerow([a["day"], a["creative_id"], a["placement"], a["billing_metric"], a["events"], a["charged"]])
+    w.writerow([])
+    w.writerow(["day_utc", "spend_usd", "recognized"])
+    for d in report["daily"]:
+        if keep(d["day"]):
+            w.writerow([d["day"], d["spend"], "yes" if d["recognized"] else "pending"])
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="campaign-{c.id}-report.csv"',
+                             "Cache-Control": "private, no-store"})
+
+
 @member_router.post("/advertiser/campaigns/{campaign_id}/creatives")
 def add_creative(campaign_id: int, body: CreativeCreate, db: Session = Depends(deps.get_db),
                  user: User = Depends(deps.get_current_active_user)):
     c = _own_campaign(db, user, campaign_id)
     try:
-        cr = wf.create_creative(db, c, _creative_data(body), actor_id=user.id, draft=not body.submit_for_review)
+        key = fin.check_client_key(body.client_key)
+        existing = fin.existing_creative(db, c.id, key)
+        if existing is not None:                 # a retried create: return the creative already made
+            return wf.creative_view(db, existing)
+        cr = wf.create_creative(db, c, {**_creative_data(body), "client_key": key}, actor_id=user.id,
+                                draft=not body.submit_for_review)
     except camp.AdError as exc:
         db.rollback()
         camp.discard_pending(db)
         raise _err(exc) from None
+    except IntegrityError:
+        db.rollback()                             # a concurrent create with the same key won the race
+        existing = fin.existing_creative(db, c.id, key)
+        if existing is None:
+            raise
+        return wf.creative_view(db, existing)
     db.commit()
     camp.send_pending(db)
     return wf.creative_view(db, cr)
@@ -691,16 +884,30 @@ def admin_settings(body: SettingsChange, db: Session = Depends(deps.get_db), adm
 
 
 @admin_router.get("/campaigns")
-def admin_campaigns(db: Session = Depends(deps.get_db), admin: User = Depends(require_ad_admin)):
-    rows = db.query(AdvCampaign).order_by(AdvCampaign.id.desc()).limit(200).all()
+def admin_campaigns(status: Optional[str] = None, q: Optional[str] = None, needs_review: bool = False,
+                    db: Session = Depends(deps.get_db), admin: User = Depends(require_ad_admin)):
+    query = db.query(AdvCampaign)
+    if status:
+        query = query.filter(AdvCampaign.status == status.strip().upper()[:20])
+    if q and q.strip():
+        term = q.strip()[:80]
+        if term.isdigit():
+            query = query.filter((AdvCampaign.id == int(term)) | (AdvCampaign.advertiser_user_id == int(term)))
+        else:
+            query = query.filter(AdvCampaign.name.ilike(f"%{term.replace('%', '').replace('_', '')}%"))
+    if needs_review:
+        pending = db.query(AdvCreative.campaign_id).filter(AdvCreative.review_status == "PENDING")
+        query = query.filter((AdvCampaign.status == "PENDING_REVIEW") | AdvCampaign.id.in_(pending))
+    rows = query.order_by(AdvCampaign.id.desc()).limit(200).all()
     out = []
     for c in rows:
         r = camp.campaign_report(db, c)
         r["advertiser_user_id"] = c.advertiser_user_id
         r["creatives"] = [wf.creative_view(db, cr) for cr in db.query(AdvCreative)
                           .filter(AdvCreative.campaign_id == c.id).order_by(AdvCreative.id.asc()).all()]
-        r["display_status"] = wf.display_status(c)
+        r["display_status"] = fin.display_status(db, c)
         r["schedule"] = wf.schedule_view(c)
+        r["objective"] = c.objective
         r["review_issues"] = c.review_issues or []
         out.append(r)
     return {"campaigns": out}

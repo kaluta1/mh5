@@ -1,21 +1,14 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import api from '@/lib/api'
 import { AdPlacementPreviews } from '@/components/ads/ad-creative-card'
 import { MissedEarnings } from '@/components/dashboard/missed-earnings'
-import { PayWithEarnings } from '@/components/wallet/pay-with-earnings'
-import { call, errorDetail, type Json } from './ad-api'
-import { CampaignForm } from './ad-campaign-form'
+import { call, errorDetail, type Json, newClientKey } from './ad-api'
+import { CampaignWizard, STEPS, type Step } from './ad-campaign-wizard'
+import { AdCreditPurchase } from './ad-credit-purchase'
 import { CreativeEditor } from './ad-creative-editor'
-
-const STATUS_TEXT: Record<string, string> = {
-  DRAFT: 'Draft', PENDING_REVIEW: 'Pending review', CHANGES_REQUESTED: 'Changes requested', ACTIVE: 'Active',
-  PAUSED: 'Paused', COMPLETED: 'Completed', REJECTED: 'Rejected', CANCELLED: 'Cancelled',
-}
-const FUNDING_TEXT: Record<string, string> = {
-  NOT_FUNDED: 'Not funded yet (the budget moves from your credit when you submit)',
-  FUNDED: 'Funded from your advertiser credit', UNSPENT_RETURNED: 'Unspent budget returned to your credit',
-}
+import { useAdText, type AdText } from './ad-text'
 
 /** Theoretical maximum of billable impressions for a budget at a CPM (never a delivery promise). */
 export function estimateImpressions(budget: string | number, cpm: string | number | null | undefined): number | null {
@@ -31,41 +24,36 @@ export function AdPreview({ creative, placements }: { creative: Json; placements
   return <AdPlacementPreviews creative={creative} placements={placements} />
 }
 
-function Packages({ packages }: { packages: Json[] }) {
-  if (!packages?.length) return null
+const STATUS_TONE: Record<string, string> = {
+  ACTIVE: 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-200',
+  SCHEDULED: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-200',
+  SUBMITTED: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-200',
+  CHANGES_REQUIRED: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200',
+  AWAITING_FUNDS: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200',
+  REJECTED: 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200',
+  PAUSED: 'bg-gray-200 text-gray-800 dark:bg-gray-700 dark:text-gray-100',
+}
+
+export function StatusBadge({ c, tx, testId = true }: { c: Json; tx: AdText; testId?: boolean }) {
+  const code = c.display_status || c.status
   return (
-    <section data-testid="ad-packages" className="overflow-x-auto rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
-      <h2 className="mb-2 font-semibold">Advertising products</h2>
-      <table className="w-full text-xs sm:text-sm">
-        <thead className="text-left text-gray-500"><tr>
-          {['Product', 'Price', 'Minimum', 'Placements', 'Payment', 'Status'].map((h) => <th key={h} className="py-1 pr-3">{h}</th>)}
-        </tr></thead>
-        <tbody>
-          {packages.map((p) => (
-            <tr key={p.code} data-testid={`ad-package-${p.code}`} className="border-t border-gray-100 align-top dark:border-gray-700">
-              <td className="py-1 pr-3 font-medium">{p.name}</td>
-              <td className="pr-3">{p.price ? `${p.price} ${p.currency || ''} — ${p.price_unit}` : (p.price_unit || '—')}</td>
-              <td className="pr-3">{p.minimum_budget ? `${p.minimum_budget} USD` : '—'}
-                {p.estimated_impressions_at_minimum ? ` (up to ${p.estimated_impressions_at_minimum.toLocaleString('en-US')} impressions)` : ''}</td>
-              <td className="pr-3">{(p.placements || []).join(', ') || '—'}</td>
-              <td className="pr-3">{p.payment || '—'}</td>
-              <td className="pr-3">{p.purchasable ? 'Available' : String(p.state || '').replace(/_/g, ' ').toLowerCase()}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </section>
+    <span data-testid={testId ? `campaign-status-${c.id}` : undefined} className={`rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_TONE[code] || 'bg-gray-100 dark:bg-gray-700'}`}>
+      {tx(`status.${code}`)}
+    </span>
   )
 }
 
-function Analytics({ c }: { c: Json }) {
+function Analytics({ c, tx }: { c: Json; tx: AdText }) {
   const rows: [string, string][] = [
-    ['Served', String(c.served_impressions ?? 0)], ['Valid (billable) impressions', String(c.valid_impressions ?? 0)],
-    ['Rejected events', String(c.invalid_events ?? 0)], ['Spent', `${c.spent} USD`],
-    ['Remaining budget', `${c.remaining_budget} USD`], ['Delivery progress', `${c.delivery_progress_percent ?? '0.0'}%`],
-    ['Estimated remaining impressions', c.estimated_remaining_impressions != null
-      ? c.estimated_remaining_impressions.toLocaleString('en-US') : 'unavailable'],
-    ['Clicks', c.clicks == null ? 'Not tracked' : String(c.clicks)],
+    [tx('report.budget'), `${c.budget_total} USD`], [tx('report.funded'), tx(`funding.${c.funding}`)],
+    [tx('report.spent'), `${c.spent} USD`], [tx('report.remaining'), `${c.remaining_budget} USD`],
+    [tx('report.valid_impressions'), String(c.valid_impressions ?? 0)], [tx('report.clicks'), String(c.clicks ?? 0)],
+    [tx('report.ctr'), c.ctr_percent != null ? `${c.ctr_percent}%` : '—'],
+    [tx('report.cpc'), c.avg_cost_per_click != null ? `${c.avg_cost_per_click} USD` : '—'],
+    [tx('report.ecpm'), c.effective_cpm != null ? `${c.effective_cpm} USD` : '—'],
+    [tx('report.invalid'), String(c.invalid_events ?? 0)], [tx('report.progress'), `${c.delivery_progress_percent ?? '0.0'}%`],
+    [tx('report.est_remaining'), c.estimated_remaining_impressions != null
+      ? `${c.estimated_remaining_impressions.toLocaleString('en-US')} (${tx('report.estimate')})` : '—'],
   ]
   return (
     <div data-testid={`campaign-analytics-${c.id}`} className="space-y-2">
@@ -73,77 +61,110 @@ function Analytics({ c }: { c: Json }) {
         {rows.map(([k, v]) => (<div key={k}><dt className="text-xs text-gray-500">{k}</dt><dd>{v}</dd></div>))}
       </dl>
       {(c.by_placement || []).length ? (
-        <p className="text-xs text-gray-500">By placement: {(c.by_placement || []).map((r: Json) =>
-          `${r.key}: ${r.valid_impressions} (${r.spend} USD)`).join(' · ')}</p>
+        <p className="text-xs text-gray-500">{tx('report.by_placement')}: {(c.by_placement || []).map((r: Json) =>
+          `${tx(`placements.${r.key}`)}: ${r.valid_impressions} (${r.spend} USD)`).join(' · ')}</p>
       ) : null}
-      {(c.daily || []).length ? (
-        <p className="text-xs text-gray-500">Daily spend: {(c.daily || []).map((d: Json) => `${d.day}: ${d.spent}`).join(' · ')}</p>
-      ) : null}
+      <p className="text-xs text-gray-500">{tx('report.actual_note')}</p>
     </div>
   )
 }
 
-const DISPLAY_TEXT: Record<string, string> = {
-  DRAFT: 'Draft', SUBMITTED: 'Submitted for review', CHANGES_REQUIRED: 'Changes required', SCHEDULED: 'Approved — scheduled',
-  ACTIVE: 'Active', PAUSED: 'Paused', ENDED: 'Ended', REJECTED: 'Rejected', CANCELLED: 'Cancelled',
-}
-
-function DailyReport({ campaignId }: { campaignId: number }) {
+function DailyReport({ campaignId, tx }: { campaignId: number; tx: AdText }) {
   const [report, setReport] = useState<Json | null>(null)
   const [error, setError] = useState('')
-  const load = () => call('get', `/advertiser/campaigns/${campaignId}/daily-report`).then(setReport).catch((e) => setError(errorDetail(e)))
-  if (!report) {
-    return (<div className="text-xs">
-      <button type="button" className="rounded border px-2 py-1" onClick={load}>Show daily report</button>
-      {error ? <span className="ml-2 text-red-600">{error}</span> : null}
-    </div>)
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  useEffect(() => {
+    call('get', `/advertiser/campaigns/${campaignId}/daily-report`).then(setReport).catch((e) => setError(errorDetail(e)))
+  }, [campaignId])
+  const inRange = (day: string) => (!from || day >= from) && (!to || day <= to)
+  const exportCsv = async () => {
+    try {
+      const q = new URLSearchParams()
+      if (from) q.set('date_from', from)
+      if (to) q.set('date_to', to)
+      const res = await api.request({ method: 'get', url: `/api/v1/advertising/advertiser/campaigns/${campaignId}/report.csv?${q}`, responseType: 'blob' })
+      if (res.status >= 400) throw { response: res }
+      const href = URL.createObjectURL(res.data as Blob)
+      const a = document.createElement('a')
+      a.href = href
+      a.download = `campaign-${campaignId}-report.csv`
+      a.click()
+      URL.revokeObjectURL(href)
+    } catch (e) {
+      setError(errorDetail(e))
+    }
   }
+  if (!report) return <p className="text-xs text-gray-500">{error || tx('common.loading')}</p>
+  const daily = (report.daily || []).filter((d: Json) => inRange(d.day))
   return (
     <div data-testid={`daily-report-${campaignId}`} className="space-y-2 overflow-x-auto text-xs">
-      <table className="w-full">
-        <thead className="text-left text-gray-500"><tr>{['Day (UTC)', 'Spend', 'Charged events', 'Other charges', 'Recognized']
-          .map((h) => <th key={h} className="pr-3">{h}</th>)}</tr></thead>
-        <tbody>{(report.daily || []).map((d: Json) => (
-          <tr key={d.day} className="border-t border-gray-100 dark:border-gray-700">
-            <td className="pr-3">{d.day}</td><td className="pr-3">{d.spend} USD</td><td className="pr-3">{d.charged_events}</td>
-            <td className="pr-3">{d.direct_charges}</td><td className="pr-3">{d.recognized ? 'Yes' : 'Pending'}</td>
-          </tr>))}</tbody>
-      </table>
-      <table className="w-full">
-        <thead className="text-left text-gray-500"><tr>{['Day', 'Creative', 'Placement', 'Billing metric', 'Events', 'Charged']
-          .map((h) => <th key={h} className="pr-3">{h}</th>)}</tr></thead>
-        <tbody>{(report.activity || []).map((a: Json, i: number) => (
-          <tr key={i} className="border-t border-gray-100 dark:border-gray-700">
-            <td className="pr-3">{a.day}</td><td className="pr-3">#{a.creative_id}</td><td className="pr-3">{a.placement}</td>
-            <td className="pr-3">{a.billing_metric}</td><td className="pr-3">{a.events}</td><td className="pr-3">{a.charged}</td>
-          </tr>))}</tbody>
-      </table>
+      <div className="flex flex-wrap items-end gap-2">
+        <label>{tx('report.from')}<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="ml-1 rounded border px-1 dark:bg-gray-900" /></label>
+        <label>{tx('report.to')}<input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="ml-1 rounded border px-1 dark:bg-gray-900" /></label>
+        <button type="button" className="rounded border px-2 py-1" onClick={exportCsv}>{tx('report.export_csv')}</button>
+      </div>
+      {daily.length === 0 ? <p className="text-gray-500">{tx('report.no_activity')}</p> : (
+        <table className="w-full">
+          <thead className="text-left text-gray-500"><tr>{['day', 'spend', 'charged_events', 'recognized']
+            .map((h) => <th key={h} className="pr-3">{tx(`report.col_${h}`)}</th>)}</tr></thead>
+          <tbody>{daily.map((d: Json) => (
+            <tr key={d.day} className="border-t border-gray-100 dark:border-gray-700">
+              <td className="pr-3">{d.day}</td><td className="pr-3">{d.spend} USD</td><td className="pr-3">{d.charged_events}</td>
+              <td className="pr-3">{d.recognized ? tx('common.yes') : tx('report.pending')}</td>
+            </tr>))}</tbody>
+        </table>
+      )}
       {(report.adjustments || []).length ? (
-        <p>Adjustments (reversed invalid activity): {(report.adjustments || []).map((a: Json) =>
-          `${a.day} ${a.billing_metric} ×${a.events} (−${a.reversed})`).join(' · ')}</p>
+        <p>{tx('report.adjustments')}: {(report.adjustments || []).map((a: Json) => `${a.day} ${a.billing_metric} ×${a.events} (−${a.reversed})`).join(' · ')}</p>
       ) : null}
       <p data-testid={`reconciliation-${campaignId}`} className={report.reconciliation?.ok ? 'text-green-700' : 'text-red-600'}>
-        {report.reconciliation?.ok ? 'Reconciled' : 'Does not reconcile'}: campaign spend {report.reconciliation?.campaign_spent} =
-        sum of days {report.reconciliation?.sum_of_days}. Remaining budget {report.remaining_budget} USD.</p>
+        {report.reconciliation?.ok ? tx('report.reconciled') : tx('report.not_reconciled')}: {report.reconciliation?.campaign_spent} = {report.reconciliation?.sum_of_days}</p>
+      {error ? <p role="alert" className="text-red-600">{error}</p> : null}
     </div>
   )
 }
 
+function readLocation(): { campaign: number | null; step: Step | undefined; isNew: boolean } {
+  if (typeof window === 'undefined') return { campaign: null, step: undefined, isNew: false }
+  const q = new URLSearchParams(window.location.search)
+  const id = Number(q.get('campaign'))
+  const step = q.get('step') as Step | null
+  return { campaign: Number.isInteger(id) && id > 0 ? id : null, step: step && STEPS.includes(step) ? step : undefined, isNew: q.get('new') === '1' }
+}
+
+function writeLocation(params: Record<string, string | number | null>) {
+  if (typeof window === 'undefined') return
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== null && v !== '') q.set(k, String(v))
+  const url = `${window.location.pathname}${q.toString() ? `?${q}` : ''}`
+  window.history.replaceState(window.history.state, '', url)
+}
+
+type Mode = { kind: 'list' } | { kind: 'wizard'; campaignId: number | null; step?: Step }
+
 export function AdvertiserDashboard() {
+  const tx = useAdText()
   const [data, setData] = useState<Json | null>(null)
   const [catalog, setCatalog] = useState<Json | null>(null)
   const [message, setMessage] = useState('')
-  const [rename, setRename] = useState<Record<number, string>>({})
-  const [creditUnits, setCreditUnits] = useState('10')
-  const [formKey, setFormKey] = useState(0)
+  const [error, setError] = useState('')
+  const [mode, setMode] = useState<Mode>(() => {
+    const loc = readLocation()
+    return loc.campaign ? { kind: 'wizard', campaignId: loc.campaign, step: loc.step } : loc.isNew ? { kind: 'wizard', campaignId: null } : { kind: 'list' }
+  })
+  const [open, setOpen] = useState<Record<number, string>>({})
+  const [confirm, setConfirm] = useState<{ id: number; action: string } | null>(null)
+  const [busy, setBusy] = useState(false)
 
   const load = useCallback(async () => {
     try {
       const [overview, cat] = await Promise.all([call('get', '/advertiser/overview'), call('get', '/advertiser/catalog')])
       setData(overview)
       setCatalog(cat)
+      setError('')
     } catch (e) {
-      setMessage(errorDetail(e))
+      setError(errorDetail(e))
     }
   }, [])
   useEffect(() => {
@@ -151,126 +172,178 @@ export function AdvertiserDashboard() {
   }, [load])
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
+    if (busy) return
+    setBusy(true)
     setMessage('')
+    setError('')
     try {
       await fn()
       setMessage(ok)
       await load()
     } catch (e) {
-      setMessage(errorDetail(e))
+      setError(errorDetail(e))
+    } finally {
+      setBusy(false)
+      setConfirm(null)
     }
   }
-  const saved = (msg: string) => {
-    setMessage(msg)
+
+  const openWizard = (campaignId: number | null, step?: Step) => {
+    setMessage('')
+    setMode({ kind: 'wizard', campaignId, step })
+    writeLocation(campaignId ? { campaign: campaignId, step: step || null } : { new: 1 })
+  }
+  const exitWizard = (msg?: string) => {
+    setMode({ kind: 'list' })
+    writeLocation({})
+    if (msg) setMessage(msg)
     load()
   }
 
-  if (!data || !catalog) return <p className="text-sm text-gray-500">{message || 'Loading…'}</p>
+  if (!data || !catalog) {
+    return (
+      <div className="space-y-2 text-sm">
+        <p className="text-gray-500" role="status">{error || tx('common.loading')}</p>
+        {error ? <button type="button" className="rounded border px-3 py-1.5" onClick={load}>{tx('common.retry')}</button> : null}
+      </div>
+    )
+  }
   const pending = data.pricing_state !== 'CONFIGURED'
+  const fundingOpen = !!data.funding_enabled && !pending
+
+  if (mode.kind === 'wizard') {
+    return (
+      <CampaignWizard key={mode.campaignId ?? 'new'} campaignId={mode.campaignId} initialStep={mode.step} catalog={catalog} overview={data}
+        onExit={exitWizard} onChanged={load} onNavigate={(id, step) => writeLocation({ campaign: id, step })} />
+    )
+  }
+
+  const campaigns: Json[] = data.campaigns || []
+  const drafts = campaigns.filter((c) => ['DRAFT', 'CHANGES_REQUESTED'].includes(c.status))
+  const ConfirmBar = ({ c, action, label, okText }: { c: Json; action: string; label: string; okText: string }) =>
+    confirm?.id === c.id && confirm.action === action ? (
+      <span className="flex flex-wrap items-center gap-2 rounded bg-amber-50 px-2 py-1 text-xs dark:bg-amber-950/30">
+        {tx(`confirm.${action}`)}
+        <button type="button" className="rounded bg-red-600 px-2 py-1 text-white" disabled={busy}
+          onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/${action}`), okText)}>{tx('common.confirm')}</button>
+        <button type="button" className="rounded border px-2 py-1" onClick={() => setConfirm(null)}>{tx('common.cancel')}</button>
+      </span>
+    ) : (
+      <button type="button" className="rounded border px-2 py-1" onClick={() => setConfirm({ id: c.id, action })}>{label}</button>
+    )
+
   return (
     <div className="space-y-6">
-      {message ? <p role="status" className="rounded bg-gray-100 p-2 text-sm dark:bg-gray-700">{message}</p> : null}
+      {message ? <p role="status" className="rounded bg-green-50 p-2 text-sm text-green-800 dark:bg-green-950/30 dark:text-green-200">{message}</p> : null}
+      {error ? <p role="alert" className="rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</p> : null}
       {pending ? (
-        <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
-          MyHigh5 advertising prices are pending approval. You can prepare draft campaigns; they can be funded and
-          submitted once prices are published.
-        </p>
-      ) : null}
+        <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">{tx('dashboard.pricing_pending')}</p>
+      ) : (
+        <p data-testid="ad-price" className="text-sm text-gray-600 dark:text-gray-300">
+          {tx('dashboard.price_line', { cpm: data.cpm_rate_usd, min: data.min_campaign_budget_usd ?? '—' })}</p>
+      )}
       {!data.campaigns_enabled ? (
-        <p data-testid="ad-not-open" className="rounded border border-gray-300 bg-gray-50 p-3 text-sm text-gray-700 dark:bg-gray-900 dark:text-gray-300">
-          MyHigh5 campaigns are not open yet: drafts can be prepared, but nothing can be bought, submitted or shown.
-        </p>
+        <p data-testid="ad-not-open" className="rounded border border-gray-300 bg-gray-50 p-3 text-sm text-gray-700 dark:bg-gray-900 dark:text-gray-300">{tx('dashboard.not_open')}</p>
       ) : null}
+
       <div className="grid gap-3 sm:grid-cols-3">
-        <div className="rounded-xl border p-3 dark:border-gray-700"><p className="text-xs text-gray-500">Available credit</p>
+        <div className="rounded-xl border p-3 dark:border-gray-700"><p className="text-xs text-gray-500">{tx('dashboard.available_credit')}</p>
           <p className="text-xl font-semibold">{data.available_credit} USD</p></div>
-        <div className="rounded-xl border p-3 dark:border-gray-700"><p className="text-xs text-gray-500">In active campaigns</p>
+        <div className="rounded-xl border p-3 dark:border-gray-700"><p className="text-xs text-gray-500">{tx('dashboard.in_campaigns')}</p>
           <p className="text-xl font-semibold">{data.credit_in_campaigns} USD</p></div>
-        <div className="rounded-xl border p-3 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300">{data.refund_policy}</div>
+        <div className="rounded-xl border p-3 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300">{tx('dashboard.refund_policy')}</div>
       </div>
-      {data.funding_enabled && !pending ? (
-        <div className="space-y-2">
-          <p className="text-sm">Add credit from Payments using the product “MyHigh5 advertiser credit” (1 unit = 1.00 USD).</p>
-          <label className="text-sm">Credit to add with earnings (USD)
-            <input value={creditUnits} onChange={(e) => setCreditUnits(e.target.value.replace(/[^0-9]/g, ''))} aria-label="Credit to add with earnings"
-              className="ml-2 w-24 rounded border px-2 py-1 dark:bg-gray-900" />
-          </label>
-          {Number(creditUnits) >= 1 ? <PayWithEarnings productCode="advertising_credit" quantity={Number(creditUnits)} onPaid={load} /> : null}
+      <AdCreditPurchase tx={tx} fundingOpen={fundingOpen} onPaid={load} />
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold">{tx('dashboard.your_campaigns')}</h2>
+        <button type="button" data-testid="create-campaign" className="rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white"
+          onClick={() => openWizard(null)}>{tx('dashboard.create')}</button>
+      </div>
+
+      {drafts.length ? (
+        <div data-testid="resume-drafts" className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm dark:border-blue-900 dark:bg-blue-950/30">
+          <p className="font-medium">{tx('dashboard.unfinished')}</p>
+          <ul className="mt-1 space-y-1">
+            {drafts.map((c) => (
+              <li key={c.id} className="flex flex-wrap items-center gap-2">
+                <span>{c.name}</span><StatusBadge c={c} tx={tx} testId={false} />
+                <button type="button" className="rounded bg-blue-600 px-2 py-1 text-xs text-white" onClick={() => openWizard(c.id)}>{tx('dashboard.continue')}</button>
+              </li>))}
+          </ul>
         </div>
       ) : null}
 
-      <CampaignForm key={formKey} catalog={catalog} onCreated={(msg) => { setFormKey(formKey + 1); saved(msg) }} />
+      {campaigns.length === 0 ? (
+        <div data-testid="empty-campaigns" className="rounded-xl border border-dashed border-gray-300 p-6 text-center text-sm dark:border-gray-600">
+          <p className="font-medium">{tx('dashboard.empty_title')}</p>
+          <p className="mt-1 text-gray-500">{tx('dashboard.empty_text')}</p>
+          <button type="button" className="mt-3 rounded bg-blue-600 px-4 py-2 text-white" onClick={() => openWizard(null)}>{tx('dashboard.create')}</button>
+        </div>
+      ) : null}
 
-      <Packages packages={(data.packages || []).filter((p: Json) => !p.package_code || p.code === 'MYHIGH5_CPM_CAMPAIGN')} />
-
-      <h2 className="font-semibold">Your campaigns</h2>
-      {(data.campaigns || []).length === 0 ? <p className="text-sm text-gray-500">No campaigns yet.</p> : null}
-      {(data.campaigns || []).map((c: Json) => {
+      {campaigns.map((c) => {
         const editable = ['DRAFT', 'CHANGES_REQUESTED'].includes(c.status)
+        const serving = ['ACTIVE', 'PAUSED'].includes(c.status)
         const closed = ['COMPLETED', 'REJECTED', 'CANCELLED'].includes(c.status)
         const schedule: Json = c.schedule || {}
+        const panel = open[c.id] || ''
+        const toggle = (name: string) => setOpen({ ...open, [c.id]: panel === name ? '' : name })
         return (
           <section key={c.id} data-testid={`campaign-${c.id}`}
             className="space-y-3 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-800">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-semibold">{c.name}</h3>
-              <span data-testid={`campaign-status-${c.id}`} className="rounded-full bg-gray-100 px-2 py-0.5 text-xs dark:bg-gray-700">
-                {DISPLAY_TEXT[c.display_status] || STATUS_TEXT[c.status] || c.status}</span>
-              <span className="text-xs text-gray-500">{FUNDING_TEXT[c.funding] || ''}</span>
+              <StatusBadge c={c} tx={tx} />
+              <span className="text-xs text-gray-500">{tx(`funding.${c.funding}`)}</span>
             </div>
-            <p>{c.package ? `${(catalog.packages || []).find((p: Json) => p.code === c.package)?.name || c.package} · ` : ''}
-              Budget {c.budget_total} USD · daily limit {c.daily_cap ?? '—'}{c.cpm_rate_usd ? ` · CPM ${c.cpm_rate_usd} USD (fixed at submission)` : ''}
-              {c.unit_rate_usd ? ` · rate ${c.unit_rate_usd} USD` : ''}</p>
+            <p>{tx('dashboard.card_line', { budget: c.budget_total, spent: c.spent, remaining: c.remaining_budget })}
+              {c.daily_cap ? ` · ${tx('dashboard.card_daily', { daily: c.daily_cap })}` : ''}</p>
             <p data-testid={`campaign-schedule-${c.id}`} className="text-xs text-gray-500">
-              {schedule.starts_after_approval ? 'Starts after approval' : `Starts ${schedule.start_at_local || '—'}`}
-              {' · '}Ends {schedule.end_at_local || '—'} ({schedule.timezone || 'UTC'})</p>
+              {schedule.starts_after_approval ? tx('budget.start_after_approval') : tx('dashboard.starts', { at: (schedule.start_at_local || '—').slice(0, 16).replace('T', ' ') })}
+              {' · '}{tx('dashboard.ends', { at: (schedule.end_at_local || '—').slice(0, 16).replace('T', ' '), tz: schedule.timezone || 'UTC' })}</p>
             {c.review_note || (c.review_issues || []).length ? (
               <div data-testid={`campaign-note-${c.id}`} className={c.status === 'CHANGES_REQUESTED' || c.status === 'REJECTED'
                 ? 'text-amber-700 dark:text-amber-400' : 'text-gray-500'}>
-                {c.review_note ? <p>Review: {c.review_note}</p> : null}
-                {(c.review_issues || []).map((i: Json, n: number) => <p key={n}>{i.category}: {i.note || 'needs changes'}</p>)}
+                {c.review_note ? <p>{tx('dashboard.review_note', { note: c.review_note })}</p> : null}
+                {(c.review_issues || []).map((i: Json, n: number) => <p key={n}>{tx(`issue_categories.${i.category}`)}: {i.note || tx('wizard.needs_changes')}</p>)}
               </div>
             ) : null}
             {(c.non_delivery_reasons || []).length ? (
               <ul data-testid={`not-serving-${c.id}`} className="list-disc pl-5 text-xs text-amber-700 dark:text-amber-400">
-                {(c.non_delivery_reasons || []).map((r: Json) => <li key={r.code}>Not serving: {r.message}</li>)}
+                {(c.non_delivery_reasons || []).map((r: Json) => <li key={r.code}>{tx('dashboard.not_serving', { reason: r.message })}</li>)}
               </ul>
-            ) : null}
-            <Analytics c={c} />
-            <DailyReport campaignId={c.id} />
-
-            <div className="space-y-2">
-              {(c.creatives || []).filter((cr: Json) => cr.review_status !== 'ARCHIVED').map((cr: Json) => (
-                <CreativeEditor key={`${cr.id}-${cr.review_status}`} campaignId={c.id} creative={cr} placements={c.placements}
-                  closed={closed} onSaved={saved} />
-              ))}
-              {!closed ? <CreativeEditor key={`new-${c.id}-${(c.creatives || []).length}`} campaignId={c.id}
-                placements={c.placements} onSaved={saved} /> : null}
-            </div>
-
-            {editable ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <input placeholder="New campaign name" aria-label="New campaign name" value={rename[c.id] || ''}
-                  onChange={(e) => setRename({ ...rename, [c.id]: e.target.value })} className="rounded border px-2 py-1 dark:bg-gray-900" />
-                <button className="rounded border px-2 py-1" disabled={!rename[c.id]}
-                  onClick={() => run(() => call('patch', `/advertiser/campaigns/${c.id}`, { name: rename[c.id] }), 'Campaign updated')}>Rename</button>
-              </div>
             ) : null}
 
             <div className="flex flex-wrap gap-2">
-              {editable ? <button className="rounded bg-blue-600 px-2 py-1 text-white disabled:opacity-50" disabled={pending || !data.campaigns_enabled}
-                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/submit`), 'Submitted for review')}>
-                {c.status === 'CHANGES_REQUESTED' ? 'Resubmit for review' : 'Submit for review'}</button> : null}
-              {['DRAFT', 'CHANGES_REQUESTED', 'PENDING_REVIEW'].includes(c.status) ? <button className="rounded border px-2 py-1"
-                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/cancel`), 'Campaign cancelled')}>Cancel campaign</button> : null}
-              {c.status === 'ACTIVE' ? <button className="rounded border px-2 py-1"
-                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/pause`), 'Paused')}>Pause</button> : null}
-              {c.status === 'PAUSED' ? <button className="rounded border px-2 py-1"
-                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/resume`), 'Resumed')}>Resume</button> : null}
-              {['ACTIVE', 'PAUSED'].includes(c.status) ? <button className="rounded border px-2 py-1"
-                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/complete`), 'Campaign ended')}>End campaign</button> : null}
+              {editable ? <button type="button" className="rounded bg-blue-600 px-3 py-1 text-white" onClick={() => openWizard(c.id)}>
+                {c.status === 'CHANGES_REQUESTED' ? tx('dashboard.fix_resubmit') : tx('dashboard.continue')}</button> : null}
+              {!editable ? <button type="button" className="rounded border px-2 py-1" onClick={() => openWizard(c.id, 'preview')}>{tx('dashboard.view_details')}</button> : null}
+              <button type="button" className="rounded border px-2 py-1" onClick={() => toggle('report')}>{panel === 'report' ? tx('dashboard.hide_report') : tx('dashboard.show_report')}</button>
+              {serving ? <button type="button" className="rounded border px-2 py-1" onClick={() => toggle('edit')}>{tx('dashboard.edit_live_ad')}</button> : null}
+              <button type="button" className="rounded border px-2 py-1" disabled={busy}
+                onClick={() => run(async () => {
+                  const copy = await call('post', `/advertiser/campaigns/${c.id}/duplicate`, { client_key: newClientKey('dup') })
+                  openWizard(copy.id)
+                }, tx('dashboard.duplicated'))}>{tx('dashboard.duplicate')}</button>
+              {c.status === 'ACTIVE' ? <button type="button" className="rounded border px-2 py-1" disabled={busy}
+                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/pause`), tx('dashboard.paused'))}>{tx('dashboard.pause')}</button> : null}
+              {c.status === 'PAUSED' ? <button type="button" className="rounded border px-2 py-1" disabled={busy}
+                onClick={() => run(() => call('post', `/advertiser/campaigns/${c.id}/resume`), tx('dashboard.resumed'))}>{tx('dashboard.resume')}</button> : null}
+              {['DRAFT', 'CHANGES_REQUESTED', 'PENDING_REVIEW'].includes(c.status)
+                ? <ConfirmBar c={c} action="cancel" label={tx('dashboard.cancel')} okText={tx('dashboard.cancelled')} /> : null}
+              {serving ? <ConfirmBar c={c} action="complete" label={tx('dashboard.end')} okText={tx('dashboard.ended')} /> : null}
             </div>
-            {editable ? <p className="text-xs text-gray-500">{catalog.launch}</p> : null}
+
+            {panel === 'report' ? (<div className="space-y-3 border-t border-gray-100 pt-3 dark:border-gray-700"><Analytics c={c} tx={tx} /><DailyReport campaignId={c.id} tx={tx} /></div>) : null}
+            {panel === 'edit' && !closed ? (
+              <div className="space-y-2 border-t border-gray-100 pt-3 dark:border-gray-700">
+                <p className="text-xs text-gray-500">{tx('dashboard.live_edit_note')}</p>
+                {(c.creatives || []).filter((cr: Json) => cr.review_status !== 'ARCHIVED').map((cr: Json) => (
+                  <CreativeEditor key={`${cr.id}-${cr.review_status}`} campaignId={c.id} creative={cr} placements={c.placements}
+                    onSaved={(msg) => { setMessage(msg); load() }} />))}
+              </div>
+            ) : null}
           </section>
         )
       })}

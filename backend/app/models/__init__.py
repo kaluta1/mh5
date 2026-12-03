@@ -107,7 +107,7 @@ from .seller_verification import (  # noqa: F401
 from .advertising_v2 import (  # noqa: F401
     AdvAdsenseBucket, AdvAdsenseImport, AdvAdsenseMonth, AdvAllocation, AdvAnnualAdsPayment, AdvCampaign,
     AdvBooking, AdvCampaignDay, AdvCreative, AdvCreditMovement, AdvEntryOrigin, AdvGeoAttestation,
-    AdvImpressionEvent, AdvLead,
+    AdvImpressionEvent, AdvLead, AdvMediaUpload,
     AdvServeDecision, AdvSettings,
 )
 from .missed_earning import MissedEarning  # noqa: F401
