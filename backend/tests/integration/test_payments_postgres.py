@@ -116,7 +116,13 @@ MISSED_EARNINGS = "d4f6a8c0e2b5_missed_earnings_kyc_only.py"
 ADVERTISING_COMPLETION = "e5a7c9e1f3b4_advertising_completion.py"
 INTERNAL_WALLET = "f6b8d0a2c4e7_internal_wallet_payments.py"
 PROMPT6 = "a8d0f2b4c6e9_annualads_commission_dsm_restorations.py"
-PROMPT7 = "c2e4a6b8d0f1_marketplace_completion.py"
+PROMPT7 = "c2e4a6b8d0f1_marketplace_completion.py"                       # production (8f1f85b8) head
+# feature/mh5-advertising-finalize: the five advertising migrations after production, in one line.
+ADV_PHASE_A = "d4f6a8b0c2e5_advertising_phase_a_packages.py"
+ADV_PHASE_A_REMEDIATION = "e7b9d1f3a5c8_advertising_phase_a_remediation.py"
+ADV_WORKFLOW = "f1a3c5e7b9d2_advertising_workflow.py"
+ADV_FINAL_INTEGRATION = "a2c4e6f8b0d3_advertising_final_integration.py"
+ADV_FINALIZE = "c7e9a1b3d5f8_advertising_finalize.py"
 PRODUCTION_REVISION = "e2f3a4b5c6d7"
 
 PAYMENT_TABLES = ("payment_settings", "payment_credentials", "payment_config_audit", "payout_wallet_verifications",
@@ -396,12 +402,21 @@ def test_the_migration_chain_is_the_one_the_deployment_plan_assumes():
             (ADVERTISING_COMPLETION, "e5a7c9e1f3b4", "d4f6a8c0e2b5", INTERNAL_WALLET),
             (INTERNAL_WALLET, "f6b8d0a2c4e7", "e5a7c9e1f3b4", PROMPT6),
             (PROMPT6, "a8d0f2b4c6e9", "f6b8d0a2c4e7", PROMPT7),
-            (PROMPT7, "c2e4a6b8d0f1", "a8d0f2b4c6e9", None)):
+            (PROMPT7, "c2e4a6b8d0f1", "a8d0f2b4c6e9", ADV_PHASE_A),
+            (ADV_PHASE_A, "d4f6a8b0c2e5", "c2e4a6b8d0f1", ADV_PHASE_A_REMEDIATION),
+            (ADV_PHASE_A_REMEDIATION, "e7b9d1f3a5c8", "d4f6a8b0c2e5", ADV_WORKFLOW),
+            (ADV_WORKFLOW, "f1a3c5e7b9d2", "e7b9d1f3a5c8", ADV_FINAL_INTEGRATION),
+            (ADV_FINAL_INTEGRATION, "a2c4e6f8b0d3", "f1a3c5e7b9d2", ADV_FINALIZE),
+            (ADV_FINALIZE, "c7e9a1b3d5f8", "a2c4e6f8b0d3", None)):
         step = load_migration(filename)
         assert (step.revision, step.down_revision, step.depends_on, step.branch_labels) == (revision, down, None, None)
         heads = [name for name, line in revisions.items() if f'"{revision}"' in line or f"'{revision}'" in line]
         assert heads == ([child] if child else [])                 # one line, no branch
-    # c2e4a6b8d0f1 is the single head
+    # c7e9a1b3d5f8 is the single head: production's c2e4a6b8d0f1 plus the five advertising migrations, no branch.
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    assert ScriptDirectory.from_config(Config(str(VERSIONS.parent.parent / "alembic.ini"))).get_heads() == ["c7e9a1b3d5f8"]
 
 
 def test_upgrade_from_the_production_revision_keeps_every_existing_row(pg):
