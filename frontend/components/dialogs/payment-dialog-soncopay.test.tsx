@@ -280,6 +280,12 @@ describe('SoncoPay bank card', () => {
   })
 })
 
+const MOBILE_METHODS = [
+  opt('usdt_bsc'),
+  opt('mm:mtn_bj', 'mobile_money', 'MTN Mobile Money (BJ)', ['BJ'], 'XOF'),
+  opt('mm:orange_ci', 'mobile_money', 'Orange Money (CI)', ['CI'], 'XOF'),
+]
+
 describe('SoncoPay USDT on Tron and mobile money', () => {
   it('offers USDT on Tron when listed and asks the server for it', async () => {
     service.getCheckoutGateway.mockResolvedValue('soncopay')
@@ -294,13 +300,10 @@ describe('SoncoPay USDT on Tron and mobile money', () => {
     delete (service as Record<string, unknown>).getSoncoPayMethods
   })
 
-  it('lets the member pick a country, then an operator offered there, and sends that operator', async () => {
+  it('switch ON: picks a country, then an operator offered there, and opens the phone step', async () => {
     service.getCheckoutGateway.mockResolvedValue('soncopay')
-    ;(service as Record<string, ReturnType<typeof vi.fn>>).getSoncoPayMethods = vi.fn().mockResolvedValue([
-      opt('usdt_bsc'),
-      opt('mm:mtn_bj', 'mobile_money', 'MTN Mobile Money (BJ)', ['BJ'], 'XOF'),
-      opt('mm:orange_ci', 'mobile_money', 'Orange Money (CI)', ['CI'], 'XOF'),
-    ])
+    ;(service as Record<string, ReturnType<typeof vi.fn>>).getSoncoPayCheckout = vi.fn().mockResolvedValue({
+      methods: MOBILE_METHODS, mobileMoneyFlow: true })
     service.createPayment.mockResolvedValue({ ...soncopayPayment, payment_method: 'mm:orange_ci' })
     await toMethodStep()
     const country = await screen.findByTestId('mobile-money-country')
@@ -326,7 +329,33 @@ describe('SoncoPay USDT on Tron and mobile money', () => {
     expect(screen.queryByText(/address/i)).toBeNull()
     expect(screen.getByTestId('mm-pin-notice')).toHaveTextContent('Never enter your mobile money PIN on MyHigh5')
     delete mm.getMobileMoneyQuote
-    delete (service as Record<string, unknown>).getSoncoPayMethods
+    delete (service as Record<string, unknown>).getSoncoPayCheckout
+  })
+
+  it.each([
+    ['switch OFF', { methods: [] as unknown[], mobileMoneyFlow: false }],
+    ['an older server (methods only)', null],
+  ])('%s: mobile money is offered as in production and paid on the SoncoPay page, with no phone step', async (_name, checkout) => {
+    service.getCheckoutGateway.mockResolvedValue('soncopay')
+    const svc = service as Record<string, ReturnType<typeof vi.fn>>
+    if (checkout) svc.getSoncoPayCheckout = vi.fn().mockResolvedValue({ ...checkout, methods: MOBILE_METHODS })
+    else svc.getSoncoPayMethods = vi.fn().mockResolvedValue(MOBILE_METHODS)
+    svc.getMobileMoneyQuote = vi.fn()
+    service.createPayment.mockResolvedValue({ ...soncopayPayment, payment_method: 'mm:orange_ci' })
+    await toMethodStep()
+    fireEvent.change(await screen.findByTestId('mobile-money-country'), { target: { value: 'CI' } })
+    fireEvent.change(screen.getByTestId('mobile-money-operator'), { target: { value: 'mm:orange_ci' } })
+    expect(screen.getByText(/SoncoPay asks for your phone number/)).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('mobile-money-pay'))
+    await screen.findByTestId('soncopay-payment-step')
+    expect(service.createPayment.mock.calls[0][1].payment_method).toBe('mm:orange_ci')
+    expect((screen.getByTestId('soncopay-checkout-link') as HTMLAnchorElement).href).toBe(CHECKOUT)
+    expect(screen.queryByTestId('mobile-money-step')).toBeNull()
+    expect(screen.queryByTestId('mm-phone')).toBeNull()
+    expect(svc.getMobileMoneyQuote).not.toHaveBeenCalled()
+    delete svc.getSoncoPayCheckout
+    delete svc.getSoncoPayMethods
+    delete svc.getMobileMoneyQuote
   })
 
   it('shows no mobile money when the server lists none', async () => {

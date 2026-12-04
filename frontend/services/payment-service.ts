@@ -4,7 +4,7 @@
  */
 import { API_URL, getEffectiveApiUrl } from '@/lib/config'
 import { apiErrorText } from '@/lib/financial-eligibility'
-import { CheckoutUnavailableError, parseCheckoutGateway, parseSoncoPayMethods, type CheckoutAvailability, type CheckoutGateway, type PaymentState, type MobileMoneyView, type SoncoPayMethod, type SoncoPayMethodOption } from '@/lib/payment-gateway'
+import { CheckoutUnavailableError, mobileMoneyEnabled, parseCheckoutGateway, parseSoncoPayMethods, type CheckoutAvailability, type CheckoutGateway, type PaymentState, type MobileMoneyView, type SoncoPayMethod, type SoncoPayMethodOption } from '@/lib/payment-gateway'
 
 export interface PaymentRecipient {
   username_or_email: string
@@ -163,6 +163,20 @@ class PaymentService {
       return parseSoncoPayMethods(response.ok ? await response.json() : null)
     } catch {
       return parseSoncoPayMethods(null)
+    }
+  }
+
+  /**
+   * The SoncoPay methods a NEW payment may use, and whether MyHigh5's own mobile money phone step is on
+   * (off, or unreadable: mobile money is paid on SoncoPay's own page).
+   */
+  async getSoncoPayCheckout(token: string): Promise<{ methods: SoncoPayMethodOption[]; mobileMoneyFlow: boolean }> {
+    try {
+      const response = await fetch(`${this.getBaseUrl()}/checkout-gateway`, { headers: this.getHeaders(token) })
+      const data = response.ok ? await response.json() : null
+      return { methods: parseSoncoPayMethods(data), mobileMoneyFlow: mobileMoneyEnabled(data) }
+    } catch {
+      return { methods: parseSoncoPayMethods(null), mobileMoneyFlow: false }
     }
   }
 

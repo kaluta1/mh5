@@ -128,10 +128,6 @@ class CheckoutClosed(SoncoPayError):
         super().__init__("SoncoPay is not taking new payments", stage="create")
 
 
-class MobileMoneyDisabled(CheckoutClosed):
-    """Mobile money is switched off (SONCOPAY_MOBILE_MONEY_ENABLED): no NEW mobile money payment is opened."""
-
-
 def is_soncopay(deposit: Any) -> bool:
     return str(getattr(deposit, "payment_provider", "") or "") == PROVIDER
 
@@ -166,9 +162,9 @@ def is_mobile_money(code: Optional[str]) -> bool:
 
 
 def mobile_money_enabled() -> bool:
-    """May members start a NEW mobile money payment (and send its request to a phone)? Off unless the server
-    sets SONCOPAY_MOBILE_MONEY_ENABLED=true. Never consulted for a payment that already exists: its webhook
-    and status checks are processed either way, so no payment is left behind."""
+    """Is MyHigh5's own phone-approval step for mobile money on (SONCOPAY_MOBILE_MONEY_ENABLED=true)? Off:
+    mobile money is offered and created as before, on SoncoPay's own page. Never consulted for listing,
+    creating, the webhook or the status checks."""
     return getattr(settings, "SONCOPAY_MOBILE_MONEY_ENABLED", False) is True
 
 
@@ -242,8 +238,7 @@ async def account_methods(db: Session) -> list:
             cached["methods"] = methods_from_answer(await client.account_methods())
         except SoncoPayError as exc:
             logger.warning("SoncoPay methods could not be read (%s)", exc.code or exc.status_code)
-    methods = [m for m in (cached["methods"] or []) if m["code"] != METHOD_USDT_BSC
-               and (m["kind"] != "mobile_money" or mobile_money_enabled())]
+    methods = [m for m in (cached["methods"] or []) if m["code"] != METHOD_USDT_BSC]
     return [_entry(METHOD_USDT_BSC, "crypto", PAY_LABEL)] + methods
 
 
@@ -437,9 +432,9 @@ def status_payload(deposit: Deposit) -> Dict[str, Any]:
         "payment_method": deposit_method(deposit),
         "payment_method_label": method_label(deposit_method(deposit)),
     }
-    if is_mobile_money(payload["payment_method"]):
-        # Whether the page may show the phone-approval step; off = SoncoPay's own page, as before 1f62511c.
-        payload["mobile_money_flow"] = mobile_money_enabled()
+    if is_mobile_money(payload["payment_method"]) and mobile_money_enabled():
+        # The page may show the phone-approval step. Off: no such field, the payload is as before 1f62511c.
+        payload["mobile_money_flow"] = True
     return payload
 
 
@@ -467,9 +462,6 @@ async def create_checkout(db: Session, deposit_id: int, *, description: str) -> 
         raise CheckoutClosed()
     amount, currency = f"{money(deposit.amount):.2f}", normalize_fiat_currency(deposit.currency or "USD")
     method = deposit_method(deposit)
-    if is_mobile_money(method) and not mobile_money_enabled():
-        db.rollback()
-        raise MobileMoneyDisabled()
     card = method == METHOD_CARD
     client = client_for(db, environment)
     db.rollback()
@@ -566,7 +558,7 @@ async def sync_deposit(db: Session, deposit: Deposit) -> Dict[str, Any]:
         db.commit()
     deposit = db.query(Deposit).filter(Deposit.id == deposit_id).one()
     payload = status_payload(deposit)
-    if is_mobile_money(deposit_method(deposit)) and outcome == "SYNCED":
+    if is_mobile_money(deposit_method(deposit)) and outcome == "SYNCED" and mobile_money_enabled():
         # Mobile money: the member's step (approve on phone, declined...) read from this same answer.
         from app.services import soncopay_mobile_money
 

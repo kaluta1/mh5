@@ -186,12 +186,26 @@ export function PaymentDialog({
   const [mobileCountry, setMobileCountry] = useState('')
   const [mobileMethod, setMobileMethod] = useState('')
 
+  // MyHigh5's own mobile money phone step (server switch SONCOPAY_MOBILE_MONEY_ENABLED). Off: mobile money is
+  // offered as before and paid on SoncoPay's own page.
+  const [mobileMoneyFlow, setMobileMoneyFlow] = useState(false)
+
   useEffect(() => {
     if (!open || gateway !== 'soncopay') return
     const token = localStorage.getItem('access_token')
-    const read = paymentService.getSoncoPayMethods
-    if (!token || typeof read !== 'function') return
+    if (!token) return
     let cancelled = false
+    const both = paymentService.getSoncoPayCheckout
+    if (typeof both === 'function') {
+      void both.call(paymentService, token).then((answer) => {
+        if (cancelled || !answer) return
+        if (Array.isArray(answer.methods)) setSoncopayMethods(answer.methods)
+        setMobileMoneyFlow(answer.mobileMoneyFlow === true)
+      })
+      return () => { cancelled = true }
+    }
+    const read = paymentService.getSoncoPayMethods
+    if (typeof read !== 'function') return
     void read.call(paymentService, token).then((m) => { if (!cancelled && Array.isArray(m)) setSoncopayMethods(m) })
     return () => { cancelled = true }
   }, [open, gateway])
@@ -226,9 +240,6 @@ export function PaymentDialog({
   // Poll the gateway while on the payment step (mobile money polls in its own step). The page says so when a
   // payment takes long and stops checking by itself after a while; it never fails a payment on its own.
   const [slowPayment, setSlowPayment] = useState(false)
-  // The phone-approval step only while the server's mobile money switch is on (its methods are listed only
-  // then). Off: a mobile money payment made earlier is shown like any SoncoPay payment (SoncoPay's own page).
-  const mobileMoneyFlow = soncopayMethods.some((m) => m.kind === 'mobile_money')
   useEffect(() => {
     if (!open || step !== 'payment' || !payment?.deposit_id || paymentConfirmed) {
       return
@@ -1067,7 +1078,9 @@ export function PaymentDialog({
                       {t('payment.continue') || 'Continue'}
                     </Button>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
-                      {t('payment.mobile_money_note_v2') || 'Next, you will see the exact amount in your currency, enter your number and approve the request on your phone.'}
+                      {mobileMoneyFlow
+                        ? (t('payment.mobile_money_note_v2') || 'Next, you will see the exact amount in your currency, enter your number and approve the request on your phone.')
+                        : (t('payment.mobile_money_note') || 'SoncoPay asks for your phone number and sends the payment request to your phone.')}
                     </p>
                   </div>
                 )

@@ -1,18 +1,19 @@
-"""SONCOPAY_MOBILE_MONEY_ENABLED: the switch of SoncoPay mobile money (phone approval, 1f62511c).
+"""SONCOPAY_MOBILE_MONEY_ENABLED: the switch of MyHigh5's own mobile money phone-approval step (1f62511c).
 
-OFF unless the server sets the literal "true" (the same pattern as INTERNAL_WALLET_PAYMENTS_ENABLED):
-  * OFF / unset: no mobile money method is listed, a new mobile money payment is refused with
-    MOBILE_MONEY_DISABLED before anything is written or sent to SoncoPay, and no request reaches a phone;
-  * USDT (BEP20, TRC20) and card payments are created exactly as before;
-  * a mobile money payment created while it was ON is still confirmed by the webhook and the status checks,
-    so a payment is never left behind;
-  * ON: the methods are listed and the phone flow works (the whole flow: test_soncopay_mobile_money.py).
+OFF unless the server sets the literal "true" (the same pattern as INTERNAL_WALLET_PAYMENTS_ENABLED). The switch
+controls ONLY the phone step:
+  * OFF / unset: mobile money is exactly as in production 8f1f85b8: listed, created for that operator only,
+    paid on SoncoPay's own page, confirmed by the webhook and the status checks, with the same answers (no new
+    field). The quote and phone-request endpoints are refused with MOBILE_MONEY_DISABLED; nothing reaches a phone.
+  * ON: the same hosted-page payment, plus the phone step (quote, one request to the phone, the member's step).
+  * USDT (BEP20, TRC20) and card are unchanged either way.
+The hosted-page mobile money tests of test_soncopay_payments.py are the 8f1f85b8 file unchanged and run with the
+switch unset: they are the production baseline.
 
 SoncoPay is a fake (httpx.MockTransport); every key, number and account is SYNTHETIC.
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import subprocess
 import sys
@@ -34,7 +35,6 @@ from tests.unit.test_soncopay_mobile_money import AIRTEL_UG, QUOTE, URL, FakeMob
 from tests.unit.test_soncopay_payments import (  # noqa: F401
     MTN_BJ,
     ORANGE_CI,
-    buy,
     buy_with,
     buyer,
     card_row,
@@ -50,6 +50,11 @@ pytestmark = pytest.mark.unit
 GATEWAY = "/api/v1/payments/checkout-gateway"
 FLAG = "SONCOPAY_MOBILE_MONEY_ENABLED"
 BACKEND = Path(__file__).resolve().parents[2]
+# The member status answer of a SoncoPay payment in production 8f1f85b8 (soncopay_payments.status_payload).
+PRODUCTION_STATUS_KEYS = {
+    "deposit_id", "provider", "status", "payment_status", "payment_state", "is_confirmed", "order_id", "payment_id",
+    "checkout_url", "invoice_url", "expires_at", "pay_address", "pay_amount", "pay_currency", "price_amount",
+    "price_currency", "tx_hash", "payment_method", "payment_method_label"}
 
 
 @pytest.fixture
@@ -64,13 +69,27 @@ def fake(monkeypatch):
     return f
 
 
-def switch(monkeypatch, on: bool):
-    monkeypatch.setattr(settings, FLAG, on)
-    scp._methods_cache.update(checked=0.0)
+def switch(monkeypatch, state: str):
+    """off = False; unset = the server's own default (the variable is not set here); on = True."""
+    if state == "unset":
+        if FLAG in os.environ:
+            pytest.skip(f"{FLAG} is set in this environment")
+        return
+    monkeypatch.setattr(settings, FLAG, state == "on")
 
 
-def created_at_soncopay(fake) -> int:
-    return len([c for c in fake.calls if c[0] == "POST" and c[1] == "/v1/payments"])
+def phone_calls(fake) -> list:
+    return [c for c in fake.calls if c[1].startswith("/v1/payments/") and c[1].endswith(("/methods", "/method"))]
+
+
+def refused_phone_step(client, buyer, dep, fake):
+    quote = client.get(QUOTE.format(dep.id), headers=bearer(buyer))
+    sent = client.post(URL.format(dep.id), headers=bearer(buyer),
+                       json={"phone": "+229 90 00 00 01", "confirmed_total": "6100", "confirmed_currency": "XOF"})
+    for answer in (quote, sent):
+        assert answer.status_code == 409 and code_of(answer) == "MOBILE_MONEY_DISABLED"
+        assert "not available" in answer.json()["detail"]["message"]
+    assert fake.chosen == [] and phone_calls(fake) == []           # nothing asked of SoncoPay, nothing to a phone
 
 
 # ===========================================================================
@@ -103,56 +122,57 @@ def test_this_test_server_runs_with_the_switch_unset_and_off():
 
 
 # ===========================================================================
-# 2. OFF (and unset): nothing listed, nothing created, nothing sent to a phone; USDT and card unchanged
+# 2. OFF / unset: hosted-page mobile money exactly as in 8f1f85b8; the phone step refused
 # ===========================================================================
 
 @pytest.mark.parametrize("state", ["off", "unset"])
-def test_off_lists_no_mobile_money_and_refuses_a_new_one_before_anything_is_written(
+def test_off_hosted_page_mobile_money_is_listed_created_and_confirmed_as_in_production(
         client, ledger, fake, buyer, monkeypatch, state):
     db = ledger
-    if state == "off":
-        switch(monkeypatch, False)
-    elif FLAG in os.environ:
-        pytest.skip(f"{FLAG} is set in this environment")
+    switch(monkeypatch, state)
     configure(db)
-    card_row(db)
-    fake.card = True
-    fake.mobile_money = [MTN_BJ, ORANGE_CI]                         # SoncoPay itself offers them
+    fake.mobile_money = [MTN_BJ, ORANGE_CI]
     shown = client.get(GATEWAY, headers=bearer(buyer)).json()
-    assert [(m["code"], m["kind"]) for m in shown["methods"]] == [("usdt_bsc", "crypto"), ("card", "card")]
-    refused = buy_with(client, buyer, "mm:mtn_bj", "k-mm-off")
-    assert refused.status_code == 409 and code_of(refused) == "MOBILE_MONEY_DISABLED"
-    assert "not available" in refused.json()["detail"]["message"]
-    assert db.query(Deposit).count() == 0 and created_at_soncopay(fake) == 0
-    # USDT on BSC and the card: created as before, with no mobile money field in their answers.
-    for method, key in (("usdt_bsc", "k-usdt"), ("card", "k-card")):
-        created = buy_with(client, buyer, method, key)
-        assert created.status_code == 200, created.text
-        dep = deposit_of(db, created)
-        _row, payload = status_after(client, db, fake, buyer, dep, status="waiting")
-        assert "mobile_money_flow" not in payload and payload["payment_method"] == method
-    assert created_at_soncopay(fake) == 2
-
-
-def test_off_keeps_usdt_on_tron_as_before(client, ledger, fake, buyer, monkeypatch):
-    db = ledger
-    switch(monkeypatch, False)
-    configure(db)
-    fake.trc20 = True
-    fake.mobile_money = [MTN_BJ]
-    codes = [m["code"] for m in client.get(GATEWAY, headers=bearer(buyer)).json()["methods"]]
-    assert codes == ["usdt_bsc", "usdt_trc20"]
-    created = buy_with(client, buyer, "usdt_trc20", "k-trc")
+    assert set(shown) == {"provider", "available", "methods"}      # the 8f1f85b8 answer, no new field
+    assert [m["code"] for m in shown["methods"]] == ["usdt_bsc", "mm:mtn_bj", "mm:orange_ci"]
+    created = buy_with(client, buyer, "mm:mtn_bj", "k-mm-off")
     assert created.status_code == 200, created.text
     dep = deposit_of(db, created)
     sent = fake.payments[dep.external_payment_id]["_body"]
-    assert dep.crypto_currency == "usdt_trc20" and sent["methods"] == ["USDT:TRON"]
+    assert sent["methods"] == ["mtn_bj"] and "method" not in sent and "phone" not in sent   # SoncoPay's page asks
+    assert created.json()["checkout_url"] == f"https://soncopay.com/pay/{dep.external_payment_id}"
+    assert dep.crypto_currency == "mm:mtn_bj" and created.json()["payment_method"] == "mm:mtn_bj"
+    row, waiting = status_after(client, db, fake, buyer, dep, status="waiting")
+    assert row.status == DepositStatus.PENDING and set(waiting) == PRODUCTION_STATUS_KEYS
+    assert waiting["checkout_url"] == created.json()["checkout_url"]
+    refused_phone_step(client, buyer, dep, fake)
+    fake.set(dep.external_payment_id, status="paid", asset="XOF", network=None)
+    data = {"id": dep.external_payment_id, "order_id": dep.order_id}
+    assert post_webhook(client, "payment.paid", data, delivery="dlv_off_1").status_code == 200
+    assert post_webhook(client, "payment.paid", data, delivery="dlv_off_1").json().get("duplicate") is True
+    db.expire_all()
+    assert db.get(Deposit, dep.id).status == DepositStatus.VALIDATED
+    assert len(db.query(AffiliateCommission).filter(AffiliateCommission.deposit_id == dep.id).all()) == 1
+    _row, paid = status_after(client, db, fake, buyer, dep, status="paid", asset="XOF", network=None)
+    assert paid["is_confirmed"] is True and set(paid) == PRODUCTION_STATUS_KEYS
 
 
-def test_a_payment_refused_by_soncopay_is_not_retried_as_mobile_money_once_switched_off(
+@pytest.mark.parametrize("state", ["off", "unset"])
+def test_off_the_phone_quote_and_request_are_refused(client, ledger, fake, buyer, monkeypatch, state):
+    db = ledger
+    switch(monkeypatch, state)
+    configure(db)
+    fake.mobile_money = [AIRTEL_UG]
+    dep = deposit_of(db, buy_with(client, buyer, "mm:airtel_ug", "k-mm-phone-off"))
+    refused_phone_step(client, buyer, dep, fake)
+    _row, shown = status_after(client, db, fake, buyer, dep, status="new")
+    assert "mobile_money_flow" not in shown and "mobile_money" not in shown
+
+
+def test_off_a_refused_mobile_money_creation_is_retried_with_the_same_key_as_in_production(
         client, ledger, fake, buyer, monkeypatch):
     db = ledger
-    switch(monkeypatch, True)
+    switch(monkeypatch, "off")
     configure(db)
     fake.mobile_money = [MTN_BJ]
     fake.fail_create = 422
@@ -160,87 +180,82 @@ def test_a_payment_refused_by_soncopay_is_not_retried_as_mobile_money_once_switc
     dep = db.query(Deposit).one()
     assert dep.status == DepositStatus.FAILED and dep.external_payment_id is None
     fake.fail_create = None
-    switch(monkeypatch, False)
-    posts = created_at_soncopay(fake)
-    again = buy_with(client, buyer, "mm:mtn_bj", "k-mm-retry")      # the same order, retried
-    assert again.status_code == 409 and code_of(again) == "MOBILE_MONEY_DISABLED"
-    with pytest.raises(scp.MobileMoneyDisabled):                    # the last guard, right before SoncoPay
-        asyncio.run(scp.create_checkout(db, dep.id, description="synthetic"))
-    assert created_at_soncopay(fake) == posts and len(fake.payments) == 0
+    again = buy_with(client, buyer, "mm:mtn_bj", "k-mm-retry")
+    assert again.status_code == 200, again.text
+    db.expire_all()
+    assert db.query(Deposit).one().external_payment_id and len(fake.payments) == 1
+
+
+@pytest.mark.parametrize("state", ["off", "on"])
+def test_usdt_and_card_are_unchanged_whatever_the_switch(client, ledger, fake, buyer, monkeypatch, state):
+    db = ledger
+    switch(monkeypatch, state)
+    configure(db)
+    card_row(db)
+    fake.card, fake.trc20 = True, True
+    fake.mobile_money = [MTN_BJ]
+    codes = [m["code"] for m in client.get(GATEWAY, headers=bearer(buyer)).json()["methods"]]
+    assert codes == ["usdt_bsc", "usdt_trc20", "card", "mm:mtn_bj"]
+    for method, key, wanted in (("usdt_bsc", "k-bsc", None), ("usdt_trc20", "k-trc", ["USDT:TRON"]),
+                                ("card", "k-card", ["card"])):
+        created = buy_with(client, buyer, method, key)
+        assert created.status_code == 200, created.text
+        dep = deposit_of(db, created)
+        assert fake.payments[dep.external_payment_id]["_body"].get("methods") == wanted
+        _row, payload = status_after(client, db, fake, buyer, dep, status="waiting")
+        assert set(payload) == PRODUCTION_STATUS_KEYS and payload["payment_method"] == method
 
 
 # ===========================================================================
-# 3. A payment created while ON: no phone request once OFF, but webhook and status checks still confirm it
+# 3. ON: the hosted page still works, and the phone step is available as built
 # ===========================================================================
 
-def test_switched_off_after_creation_sends_nothing_to_the_phone_but_the_payment_is_still_confirmed(
+def test_on_both_flows_the_phone_step_and_the_hosted_page(client, ledger, fake, buyer, monkeypatch):
+    db = ledger
+    switch(monkeypatch, "on")
+    configure(db)
+    fake.mobile_money = [AIRTEL_UG]
+    shown = client.get(GATEWAY, headers=bearer(buyer)).json()
+    assert shown["mobile_money_enabled"] is True and "mm:airtel_ug" in [m["code"] for m in shown["methods"]]
+
+    # Phone step: quote, ONE request to the phone, the member's step in the status answer.
+    phone_dep = deposit_of(db, buy_with(client, buyer, "mm:airtel_ug", "k-mm-on-phone"))
+    _row, status = status_after(client, db, fake, buyer, phone_dep, status="new")
+    assert status["mobile_money_flow"] is True and "stage" in status["mobile_money"]
+    assert client.get(QUOTE.format(phone_dep.id), headers=bearer(buyer)).status_code == 200
+    sent = ask(client, buyer, phone_dep)
+    assert sent.status_code == 200, sent.text
+    assert len(fake.chosen) == 1 and fake.chosen[0]["phone"] == "+256700000123"
+
+    # Hosted page: the same payment kind paid on SoncoPay's page without the phone step, confirmed once.
+    hosted = buy_with(client, buyer, "mm:airtel_ug", "k-mm-on-hosted")
+    assert hosted.status_code == 200, hosted.text
+    hosted_dep = deposit_of(db, hosted)
+    assert hosted.json()["checkout_url"] == f"https://soncopay.com/pay/{hosted_dep.external_payment_id}"
+    fake.set(hosted_dep.external_payment_id, status="paid", asset="UGX", network=None)
+    data = {"id": hosted_dep.external_payment_id, "order_id": hosted_dep.order_id}
+    assert post_webhook(client, "payment.paid", data, delivery="dlv_on_hosted").status_code == 200
+    db.expire_all()
+    assert db.get(Deposit, hosted_dep.id).status == DepositStatus.VALIDATED
+    assert len(fake.chosen) == 1                                    # nothing more reached a phone
+
+
+def test_switched_off_after_creation_the_phone_step_stops_and_the_payment_is_still_confirmed(
         client, ledger, fake, buyer, monkeypatch):
     db = ledger
-    switch(monkeypatch, True)
+    switch(monkeypatch, "on")
     configure(db)
     fake.mobile_money = [MTN_BJ]
     created = buy_with(client, buyer, "mm:mtn_bj", "k-mm-live")
     assert created.status_code == 200, created.text
     dep = deposit_of(db, created)
-    switch(monkeypatch, False)
-
-    quote = client.get(QUOTE.format(dep.id), headers=bearer(buyer))
-    assert quote.status_code == 409 and code_of(quote) == "MOBILE_MONEY_DISABLED"
-    sent = client.post(URL.format(dep.id), headers=bearer(buyer),
-                       json={"phone": "+229 90 00 00 01", "confirmed_total": "6100", "confirmed_currency": "XOF"})
-    assert sent.status_code == 409 and code_of(sent) == "MOBILE_MONEY_DISABLED"
-    assert fake.chosen == [] and not any(c[1].endswith(("/methods", "/method")) and c[1].startswith("/v1/payments/")
-                                         for c in fake.calls)
-
-    # Status checks still read SoncoPay; the page is told to use SoncoPay's own page (no phone step).
+    switch(monkeypatch, "off")
+    refused_phone_step(client, buyer, dep, fake)
     row, shown = status_after(client, db, fake, buyer, dep, status="waiting")
-    assert row.status == DepositStatus.PENDING and shown["mobile_money_flow"] is False
-    assert shown["checkout_url"] == created.json()["checkout_url"]
-
-    # The webhook confirms it, once.
+    assert row.status == DepositStatus.PENDING and set(shown) == PRODUCTION_STATUS_KEYS
     fake.set(dep.external_payment_id, status="paid", asset="XOF", network=None)
     data = {"id": dep.external_payment_id, "order_id": dep.order_id}
     assert post_webhook(client, "payment.paid", data, delivery="dlv_switch_1").status_code == 200
-    assert post_webhook(client, "payment.paid", data, delivery="dlv_switch_1").json().get("duplicate") is True
     db.expire_all()
     assert db.get(Deposit, dep.id).status == DepositStatus.VALIDATED
     assert len(db.query(AffiliateCommission).filter(AffiliateCommission.deposit_id == dep.id).all()) == 1
-    # A replay of the same order is answered with the payment already made, never refused.
-    replay = buy_with(client, buyer, "mm:mtn_bj", "k-mm-live")
-    assert replay.status_code == 200 and replay.json()["deposit_id"] == dep.id
-
-
-def test_the_status_check_confirms_a_mobile_money_payment_while_switched_off(client, ledger, fake, buyer,
-                                                                             monkeypatch):
-    db = ledger
-    switch(monkeypatch, True)
-    configure(db)
-    fake.mobile_money = [MTN_BJ]
-    dep = deposit_of(db, buy_with(client, buyer, "mm:mtn_bj", "k-mm-status"))
-    switch(monkeypatch, False)
-    row, shown = status_after(client, db, fake, buyer, dep, status="paid", asset="XOF", network=None)
-    assert row.status == DepositStatus.VALIDATED and shown["is_confirmed"] is True
-
-
-# ===========================================================================
-# 4. ON: listed, created, quoted and sent to the phone
-# ===========================================================================
-
-def test_on_offers_mobile_money_and_runs_the_phone_flow(client, ledger, fake, buyer, monkeypatch):
-    db = ledger
-    switch(monkeypatch, True)
-    configure(db)
-    fake.mobile_money = [AIRTEL_UG]
-    shown = client.get(GATEWAY, headers=bearer(buyer)).json()
-    assert "mm:airtel_ug" in [m["code"] for m in shown["methods"]]
-    created = client.post("/api/v1/payments/create", headers={**bearer(buyer), "Idempotency-Key": "k-mm-on"},
-                          json={"amount": 50.0, "currency": "usd", "product_code": "annual_membership",
-                                "payment_method": "mm:airtel_ug"})
-    assert created.status_code == 200, created.text
-    dep = deposit_of(db, created)
-    _row, status = status_after(client, db, fake, buyer, dep, status="new")
-    assert status["mobile_money_flow"] is True
-    assert client.get(QUOTE.format(dep.id), headers=bearer(buyer)).status_code == 200
-    sent = ask(client, buyer, dep)
-    assert sent.status_code == 200, sent.text
-    assert len(fake.chosen) == 1 and fake.chosen[0]["phone"] == "+256700000123"

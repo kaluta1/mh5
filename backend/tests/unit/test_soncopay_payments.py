@@ -151,13 +151,6 @@ def environment(monkeypatch):
 
 
 @pytest.fixture
-def mobile_money_on(monkeypatch):
-    """SONCOPAY_MOBILE_MONEY_ENABLED=true: mobile money is OFF unless the server sets it (see
-    test_soncopay_mobile_money_switch.py for OFF and unset)."""
-    monkeypatch.setattr(settings, "SONCOPAY_MOBILE_MONEY_ENABLED", True)
-
-
-@pytest.fixture
 def nowpayments_calls(monkeypatch):
     """NOWPayments is never reached: its functions are replaced and every call recorded."""
     calls = []
@@ -1005,7 +998,6 @@ def test_usdt_on_tron_is_created_restricted_and_confirmed_only_on_tron(client, l
     assert len(db.query(AffiliateCommission).filter(AffiliateCommission.deposit_id == dep.id).all()) == 1
 
 
-@pytest.mark.usefixtures("mobile_money_on")
 def test_mobile_money_appears_only_once_soncopay_enables_it_with_its_country_and_currency(client, ledger, fake, buyer):
     db = ledger
     configure(db)
@@ -1023,7 +1015,6 @@ def test_mobile_money_appears_only_once_soncopay_enables_it_with_its_country_and
          "currency": "XOF"}]
 
 
-@pytest.mark.usefixtures("mobile_money_on")
 def test_a_mobile_money_payment_goes_to_soncopays_page_for_that_operator_only(client, ledger, fake, buyer):
     db = ledger
     configure(db)
@@ -1061,7 +1052,6 @@ def test_a_mobile_money_payment_goes_to_soncopays_page_for_that_operator_only(cl
     _assert_all_journals_balance(db)
 
 
-@pytest.mark.usefixtures("mobile_money_on")
 @pytest.mark.parametrize("status_, deposit_status", [("expired", DepositStatus.EXPIRED),
                                                      ("failed", DepositStatus.FAILED),
                                                      ("waiting", DepositStatus.PENDING)])
@@ -1075,7 +1065,6 @@ def test_mobile_money_pending_failed_and_expired_credit_nothing(client, ledger, 
     assert row.status == deposit_status and shown["is_confirmed"] is False and benefits(db, dep) == before
 
 
-@pytest.mark.usefixtures("mobile_money_on")
 def test_a_method_soncopay_withdrew_is_refused_and_earlier_deposits_keep_theirs(client, ledger, fake, buyer):
     db = ledger
     configure(db)

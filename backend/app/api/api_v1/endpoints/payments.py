@@ -79,7 +79,7 @@ class CreatePaymentRequest(BaseModel):
 
 METHOD_UNAVAILABLE = {"code": "PAYMENT_METHOD_UNAVAILABLE",
                       "message": "This payment method is not available at the moment. Please choose another one."}
-# SONCOPAY_MOBILE_MONEY_ENABLED is off: no new mobile money payment and no request to a phone.
+# SONCOPAY_MOBILE_MONEY_ENABLED is off: no phone-approval step (mobile money is paid on SoncoPay's own page).
 MOBILE_MONEY_DISABLED = {"code": "MOBILE_MONEY_DISABLED",
                          "message": "Mobile money is not available at the moment. Please choose another payment method."}
 
@@ -156,15 +156,13 @@ async def _attach_soncopay_checkout(db: Session, deposit_id: int, description: s
     try:
         deposit = await soncopay_payments.create_checkout(db, deposit_id, description=description)
         db.commit()
-    except soncopay_payments.CheckoutClosed as exc:
-        # SoncoPay stopped taking new payments (or mobile money was switched off) meanwhile: nothing was sent.
+    except soncopay_payments.CheckoutClosed:
+        # SoncoPay stopped taking new payments meanwhile: nothing was sent to it.
         db.rollback()
         deposit = db.query(Deposit).filter(Deposit.id == deposit_id).with_for_update().one()
         if deposit.status == DepositStatus.PENDING and not deposit.external_payment_id:
             deposit.status = DepositStatus.FAILED
         db.commit()
-        if isinstance(exc, soncopay_payments.MobileMoneyDisabled):
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=CHECKOUT_UNAVAILABLE)
     except (SoncoPayError, FinancialIntegrityError) as exc:
         db.rollback()
@@ -190,8 +188,10 @@ async def checkout_gateway(
         return {"provider": "none", "available": False, "message": checkout_routing.UNAVAILABLE_MESSAGE}
     if gateway == "soncopay":
         # Only the methods SoncoPay opens to this account (a card only while it lists one).
-        return {"provider": gateway, "available": True, "methods": await soncopay_payments.account_methods(db),
-                "mobile_money_enabled": soncopay_payments.mobile_money_enabled()}
+        answer = {"provider": gateway, "available": True, "methods": await soncopay_payments.account_methods(db)}
+        if soncopay_payments.mobile_money_enabled():
+            answer["mobile_money_enabled"] = True        # the page may show the phone-approval step
+        return answer
     return {"provider": gateway, "available": True}
 
 
@@ -371,10 +371,6 @@ async def create_payment(
                 if soncopay_settings.checkout_environment(db) != existing.provider_environment:
                     db.rollback()
                     raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=CHECKOUT_UNAVAILABLE)
-                if (soncopay_payments.is_mobile_money(soncopay_payments.deposit_method(existing))
-                        and not soncopay_payments.mobile_money_enabled()):
-                    db.rollback()
-                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
                 return await _attach_soncopay_checkout(
                     db, int(existing.id), f"MyHigh5 {product.name} - deposit {int(existing.id)}")
             raise HTTPException(status_code=409, detail="Payment creation is already in progress")
@@ -391,9 +387,6 @@ async def create_payment(
     wanted_method = (request.payment_method or soncopay_payments.METHOD_USDT_BSC).strip().lower()
     if wanted_method not in soncopay_payments.METHOD_LABELS and not soncopay_payments.is_mobile_money(wanted_method):
         raise HTTPException(status_code=400, detail=METHOD_UNAVAILABLE)
-    if soncopay_payments.is_mobile_money(wanted_method) and not soncopay_payments.mobile_money_enabled():
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
     method_row_id = None
     if wanted_method != soncopay_payments.METHOD_USDT_BSC:
         card_row = (soncopay_payments.payment_method_row(db, soncopay_payments.METHOD_CARD)

@@ -50,23 +50,23 @@ describe('parseSoncoPayMethods', () => {
       .toEqual(['usdt_bsc'])
     expect(codes({ provider: 'soncopay', available: true })).toEqual(['usdt_bsc'])
     expect(codes(null)).toEqual(['usdt_bsc'])
-    const [mm] = parseSoncoPayMethods({ mobile_money_enabled: true, methods: [{ code: 'mm:mtn_bj', kind: 'mobile_money',
-      label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' }] })
+    const [mm] = parseSoncoPayMethods({ methods: [{ code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)',
+      countries: ['BJ'], currency: 'XOF' }] })
     expect(mm).toEqual({ code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' })
     expect(soncopayMethodLabel('mm:airtel_cd')).toBe('Mobile money (airtel_cd)')
     expect(soncopayMethodLabel('card')).toBe('Bank card')
   })
 
-  it('drops mobile money unless the server says its switch is on (missing, false or a string = off)', () => {
-    const methods = [{ code: 'usdt_bsc' }, { code: 'card', kind: 'card' },
-      { code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' }]
+  it('keeps listed mobile money whatever the phone-step switch says; the switch is on only for a literal true', () => {
+    const methods = [{ code: 'usdt_bsc' }, { code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)' }]
     const codes = (data: unknown) => parseSoncoPayMethods(data).map((m) => m.code)
-    for (const off of [{ methods }, { methods, mobile_money_enabled: false }, { methods, mobile_money_enabled: 'true' }]) {
-      expect(codes(off)).toEqual(['usdt_bsc', 'card'])
-      expect(mobileMoneyEnabled(off)).toBe(false)
+    for (const answer of [{ methods }, { methods, mobile_money_enabled: false }, { methods, mobile_money_enabled: true }]) {
+      expect(codes(answer)).toEqual(['usdt_bsc', 'mm:mtn_bj'])
     }
-    expect(codes({ methods, mobile_money_enabled: true })).toEqual(['usdt_bsc', 'card', 'mm:mtn_bj'])
-    expect(mobileMoneyEnabled({ mobile_money_enabled: true })).toBe(true)
+    expect(mobileMoneyEnabled({ methods })).toBe(false)
+    expect(mobileMoneyEnabled({ mobile_money_enabled: false })).toBe(false)
+    expect(mobileMoneyEnabled({ mobile_money_enabled: 'true' })).toBe(false)
     expect(mobileMoneyEnabled(null)).toBe(false)
+    expect(mobileMoneyEnabled({ mobile_money_enabled: true })).toBe(true)
   })
 })
