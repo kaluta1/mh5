@@ -613,3 +613,71 @@ def test_country_targeting_uses_the_signed_in_members_profile_country(world, cli
     assert not anon.get("fill") or anon.get("campaign_id") != c.id           # unknown country: not targeted
     member = client.post("/api/v1/ads/decide", json=body, headers={**ua, **_bearer(viewer)}).json()
     assert member.get("fill") and member["creative"]["headline"] == COMPLETE["headline"], member
+
+
+# ---------------------------------------------------------------- manual approval, whatever the moderation switch
+
+@pytest.mark.parametrize("moderation", ["off", "on_and_clear"])
+def test_creatives_need_manual_approval_and_never_serve_unapproved_whatever_the_moderation_switch(world, monkeypatch,
+                                                                                                  moderation):
+    """ENABLE_CONTENT_MODERATION is site-wide (comments, contestants, verifications). Off (the production
+    default) or on with a clean answer, an ad creative still needs an administrator's approval, and nothing
+    unapproved, rejected or a pending revision is ever served."""
+    from app.core.config import settings
+    from app.models.advertising_v2 import AdvServeDecision
+    from app.services import ad_delivery as dl
+    from app.services.content_moderation import content_moderation_service as svc
+
+    monkeypatch.setattr(settings, "ENABLE_CONTENT_MODERATION", moderation != "off")
+    if moderation == "off":
+        monkeypatch.setattr(svc, "enabled", False)
+    else:
+        class Clean:
+            flags, details = [], {}
+        monkeypatch.setattr(svc, "enabled", True)
+        monkeypatch.setattr(svc, "is_configured", lambda: True, raising=False)
+        monkeypatch.setattr(svc, "moderate_image", lambda url: Clean(), raising=False)
+        monkeypatch.setattr(settings, "BACKEND_PUBLIC_URL", "https://api.example.test", raising=False)
+    db = world
+    _configure(db, "0.50")
+    adv = _user(db, f"fin-mod-{moderation}@t.com")
+    _fund(db, adv, "50.00")
+    c = _draft_campaign(db, adv)
+    cr = wf.create_creative(db, c, {**COMPLETE, "image_url": None}, actor_id=adv.id, draft=False)
+    camp.submit_campaign(db, adv, c)
+    db.commit()
+    assert cr.review_status == "PENDING" and cr.auto_review["status"] in ("CLEAR", "FLAGGED", "MANUAL_ONLY")
+    admin = _admin(db)
+    with pytest.raises(camp.AdError) as exc:                                  # no approved creative: no launch
+        camp.review_campaign(db, admin, c, approve=True, note="ok")
+    assert exc.value.code == "NO_APPROVED_CREATIVE"
+    db.rollback()
+
+    def serves():
+        out = []
+        for i in range(25):
+            d = dl.decide(db, page_type="FEED", slot_kind="IN_FEED", slot_key=f"k{i}", contestant_id=None,
+                          viewer=dl.viewer_hash(None, f"10.9.{i}.1", "Mozilla/5.0"), now=T0)
+            if d.get("fill") and d.get("source") == "MYHIGH5":
+                out.append(d["creative"]["headline"])
+        return out
+
+    assert serves() == []                                                    # pending: never served
+    camp.review_creative(db, admin, cr, approve=True, note="ok")
+    camp.review_campaign(db, admin, c, approve=True, note="ok")
+    db.commit()
+    assert set(serves()) == {COMPLETE["headline"]}
+    # A second creative still pending and a pending revision of the approved one never serve.
+    pending = wf.create_creative(db, c, {**COMPLETE, "headline": "Not approved yet"}, actor_id=adv.id, draft=False)
+    rev = wf.edit_creative(db, c, cr, {"headline": "Revised, in review"}, actor_id=adv.id)
+    wf.submit_creative(db, c, rev, actor_id=adv.id)
+    db.commit()
+    assert pending.review_status == "PENDING" and rev.review_status == "PENDING" and rev.id != cr.id
+    assert set(serves()) == {COMPLETE["headline"]}
+    # Rejected after approval: no longer served at all.
+    camp.review_creative(db, admin, cr, approve=False, note="Withdrawn")
+    db.commit()
+    assert serves() == []
+    served_ids = {cid for (cid,) in db.query(AdvServeDecision.creative_id).filter(
+        AdvServeDecision.creative_id.isnot(None)).all()}
+    assert served_ids == {cr.id}
