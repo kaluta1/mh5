@@ -189,14 +189,25 @@ def test_unexpected_error_logs_type_and_frames_only(test_sessions, logs):
 
 
 def test_authenticate_database_error_not_logged_with_identifier(db, logs, monkeypatch):
+    """authenticate() looks the account up with auth_security.find_account (since 67dedd8a, case-insensitive
+    when unambiguous), so that is the lookup that fails here. The driver error carries what a real one
+    would: the bound login identifier and a connection string with its password."""
     from app.crud.crud_user import user as crud_user
 
-    def boom(*a, **k):
-        raise IntegrityError("SELECT * FROM users WHERE email = %(e)s", {"e": EMAIL}, FakePgError(f"x {EMAIL}"))
-    monkeypatch.setattr(type(crud_user), "get_by_email", boom)
+    dsn_password = "pG-DSN-SECRET-v8Kq2xN4"
+    dsn = f"postgresql://mh5_app:{dsn_password}@10.20.30.40:5432/mh5"
+    calls = []
+
+    def boom(db_, address):
+        calls.append(address)
+        raise IntegrityError("SELECT * FROM users WHERE users.email = %(email_1)s", {"email_1": EMAIL},
+                             FakePgError(f"connection to {dsn} failed for {EMAIL}"))
+    monkeypatch.setattr("app.services.auth_security.find_account", boom)
     with pytest.raises(IntegrityError):
         crud_user.authenticate(db, email_or_username=EMAIL, password=PW)
+    assert calls == [EMAIL]                                                   # the patched lookup is the one used
     assert_clean(logs.text)
+    assert dsn_password not in logs.text and dsn not in logs.text
     assert "Database error during authentication: IntegrityError" in logs.text
 
 

@@ -359,7 +359,11 @@ def test_links_from_before_email2_are_dead_and_harmless(client, db, email_outbox
 # ===========================================================================
 
 def test_email1_registry_is_unchanged():
-    assert len(EMAIL_EVENTS) == 57
+    # 57 audited events + 3 added deliberately: PAYOUT.STATUS_UPDATE (05476c2f, SoncoPay payout status),
+    # BILLING.ADVERTISING_UPDATE (6b0b9766, advertising), BILLING.WALLET_PAYMENT_UPDATE (3aa5f513, wallet).
+    added = {"PAYOUT.STATUS_UPDATE", "BILLING.ADVERTISING_UPDATE", "BILLING.WALLET_PAYMENT_UPDATE"}
+    assert len(EMAIL_EVENTS) == 60 and added <= set(EMAIL_EVENTS)
+    assert len(set(EMAIL_EVENTS) - added) == 57
     assert EMAIL_EVENTS["AUTH.EMAIL_VERIFICATION"].trigger_implemented
     assert EMAIL_EVENTS["AUTH.WELCOME"].trigger_implemented
     for key in ("AUTH.ACCOUNT_SUSPENDED", "AUTH.ACCOUNT_RESTORED"):         # deliberately not wired in this task

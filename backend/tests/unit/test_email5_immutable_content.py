@@ -42,8 +42,18 @@ from tests.unit.test_email5_provider_delivery import webhook_secret  # noqa: F40
 from tests.unit.test_held_nomination_visibility import _nominate, _safety, api_world, world  # noqa: F401  (fixtures)
 from tests.unit.test_phase5_contest_eligibility import person
 
+# The outbox clock is relative to the real one (set per test by _relative_clock): the real code paths
+# (submission endpoint, KYC notifier, register) queue rows at datetime.utcnow(), so a fixed calendar T0
+# stopped reaching them once that date was in the past (rows "not yet due": QUEUED, 0 attempts).
 T0 = datetime(2026, 10, 6, 9, 0, 0)
 RECLAIM = T0 + STALE_PROCESSING_AFTER + timedelta(minutes=1)
+
+
+@pytest.fixture(autouse=True)
+def _relative_clock(monkeypatch):
+    t0 = datetime.utcnow().replace(microsecond=0) + timedelta(minutes=1)
+    monkeypatch.setitem(globals(), "T0", t0)
+    monkeypatch.setitem(globals(), "RECLAIM", t0 + STALE_PROCESSING_AFTER + timedelta(minutes=1))
 LINK_EVENTS = (EmailEvent.AUTH_EMAIL_VERIFICATION.value, EmailEvent.AUTH_PASSWORD_RESET.value)
 
 

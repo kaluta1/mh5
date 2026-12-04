@@ -393,11 +393,20 @@ def test_Q_R_eligibility_payloads_carry_no_kyc_or_protected_data(client, db):
 
 def test_S_AA_AB_adult_withdrawal_works_and_replay_is_idempotent(client, db, provider):
     """Dual cashout: the withdrawal endpoint is a USD Cashout REQUEST. It is
-    reserved once and no payout provider is called."""
+    reserved once and no payout provider is called. Since 209dd82d every cashout,
+    USD included, first needs an APPROVED KYC: without it the adult is refused and
+    nothing is reserved."""
+    from app.models.kyc import KYCStatus
+    from tests.unit.test_cashout_kyc_and_geography_rbac import set_kyc
+
     a = adult(db)
     earnings(db, a)
     a.cashout_method = "USD"
     db.commit()
+    refused = withdraw(client, a, 120, "adult-0")
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "KYC_NOT_APPROVED", refused.text
+    assert db.query(AffiliateCashoutRequest).count() == 0 and provider == []
+    set_kyc(db, a, KYCStatus.APPROVED)
     r = withdraw(client, a, 120, "adult-1")
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "requested" and r.json()["fee"] == 20.0

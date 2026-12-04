@@ -510,9 +510,11 @@ def test_a_super_admin_is_still_bound_by_the_password_and_the_financial_safeguar
     assert code_of(grant(client, boss, boss)) == "SELF_ACTION_FORBIDDEN"
     assert code_of(grant(client, boss, referral)) == "COMMISSION_CONFLICT"
     assert code_of(grant(client, boss, referral, current_password="wrong")) == "REAUTH_REQUIRED"
-    # Nor one's own identity verified.
+    # Nor one's own identity verified. Since f68c9889 KYC is decided by the provider only: the manual
+    # verify route refuses everyone (410), a Super Admin acting on their own account included, and
+    # changes nothing (identity_verified is checked below).
     own = client.put(f"/api/v1/admin/users/{boss.id}/kyc/verify", headers=bearer(boss))
-    assert code_of(own) == "SELF_ACTION_FORBIDDEN"
+    assert own.status_code == 410 and code_of(own) == "KYC_DECIDED_BY_PROVIDER", own.text
     # The KYC settings: the permission is there, the password is still asked for.
     for password in ("", "wrong"):
         refused = client.put("/api/v1/kyc/admin/settings", headers=bearer(boss),

@@ -103,8 +103,12 @@ SENSITIVE = ("Jane", "Doe", "1990-01-01", "P1234567", "document number", "passpo
 # ===========================================================================
 
 def test_registry_is_unchanged_and_only_the_audited_events_are_wired():
-    # 53 of EMAIL-1 + PAYOUT.WALLET_CONFIRMATION (dual cashout) + 3 wallet approval events (2026-10-18)
-    assert len(EMAIL_EVENTS) == 57
+    # 53 of EMAIL-1 + PAYOUT.WALLET_CONFIRMATION (dual cashout) + 3 wallet approval events (2026-10-18) = 57
+    # 57 audited events + 3 added deliberately: PAYOUT.STATUS_UPDATE (05476c2f, SoncoPay payout status),
+    # BILLING.ADVERTISING_UPDATE (6b0b9766, advertising), BILLING.WALLET_PAYMENT_UPDATE (3aa5f513, wallet).
+    added = {"PAYOUT.STATUS_UPDATE", "BILLING.ADVERTISING_UPDATE", "BILLING.WALLET_PAYMENT_UPDATE"}
+    assert len(EMAIL_EVENTS) == 60 and added <= set(EMAIL_EVENTS)
+    assert len(set(EMAIL_EVENTS) - added) == 57
     wired_now = {k for k, d in EMAIL_EVENTS.items() if d.trigger_implemented and (k.startswith("KYC.") or k.startswith("CONTEST."))}
     assert wired_now == {
         "KYC.APPROVED", "KYC.REJECTED", "KYC.ACTION_REQUIRED",
@@ -124,8 +128,10 @@ def test_registry_is_unchanged_and_only_the_audited_events_are_wired():
                   and k.split(".")[0] in ("BILLING", "AFFILIATE", "PAYOUT")}
     # as before EMAIL-3, plus the payout wallet confirmation link added by the dual cashout
     # ... and the individual payout emails approved by the owner on 2026-10-18
+    # ... and the 3 status emails added deliberately on 2026-11-02/03 (`added` above), each wired by its feature
     assert live_money == {"BILLING.PAYMENT_CONFIRMED", "AFFILIATE.INVITATION", "PAYOUT.WALLET_CONFIRMATION",
-                          "AFFILIATE.COMMISSION_EARNED", "PAYOUT.COMPLETED", "PAYOUT.FAILED", "PAYOUT.WALLET_SUBMITTED", "PAYOUT.WALLET_APPROVED", "PAYOUT.WALLET_REJECTED"}
+                          "AFFILIATE.COMMISSION_EARNED", "PAYOUT.COMPLETED", "PAYOUT.FAILED", "PAYOUT.WALLET_SUBMITTED", "PAYOUT.WALLET_APPROVED", "PAYOUT.WALLET_REJECTED",
+                          "PAYOUT.STATUS_UPDATE", "BILLING.ADVERTISING_UPDATE", "BILLING.WALLET_PAYMENT_UPDATE"}
 
 
 def test_business_modules_never_talk_to_a_provider():
