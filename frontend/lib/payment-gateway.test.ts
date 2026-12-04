@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isFinalState, isSoncoPay, parseCheckoutGateway, parseSoncoPayMethods, paymentStateText, safeCheckoutUrl, soncopayMethodLabel } from './payment-gateway'
+import { isFinalState, isSoncoPay, mobileMoneyEnabled, parseCheckoutGateway, parseSoncoPayMethods, paymentStateText, safeCheckoutUrl, soncopayMethodLabel } from './payment-gateway'
 
 describe('lib/payment-gateway', () => {
   it('reads a gateway only from an explicit available answer', () => {
@@ -50,10 +50,23 @@ describe('parseSoncoPayMethods', () => {
       .toEqual(['usdt_bsc'])
     expect(codes({ provider: 'soncopay', available: true })).toEqual(['usdt_bsc'])
     expect(codes(null)).toEqual(['usdt_bsc'])
-    const [mm] = parseSoncoPayMethods({ methods: [{ code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)',
-      countries: ['BJ'], currency: 'XOF' }] })
+    const [mm] = parseSoncoPayMethods({ mobile_money_enabled: true, methods: [{ code: 'mm:mtn_bj', kind: 'mobile_money',
+      label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' }] })
     expect(mm).toEqual({ code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' })
     expect(soncopayMethodLabel('mm:airtel_cd')).toBe('Mobile money (airtel_cd)')
     expect(soncopayMethodLabel('card')).toBe('Bank card')
+  })
+
+  it('drops mobile money unless the server says its switch is on (missing, false or a string = off)', () => {
+    const methods = [{ code: 'usdt_bsc' }, { code: 'card', kind: 'card' },
+      { code: 'mm:mtn_bj', kind: 'mobile_money', label: 'MTN Mobile Money (BJ)', countries: ['BJ'], currency: 'XOF' }]
+    const codes = (data: unknown) => parseSoncoPayMethods(data).map((m) => m.code)
+    for (const off of [{ methods }, { methods, mobile_money_enabled: false }, { methods, mobile_money_enabled: 'true' }]) {
+      expect(codes(off)).toEqual(['usdt_bsc', 'card'])
+      expect(mobileMoneyEnabled(off)).toBe(false)
+    }
+    expect(codes({ methods, mobile_money_enabled: true })).toEqual(['usdt_bsc', 'card', 'mm:mtn_bj'])
+    expect(mobileMoneyEnabled({ mobile_money_enabled: true })).toBe(true)
+    expect(mobileMoneyEnabled(null)).toBe(false)
   })
 })

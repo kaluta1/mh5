@@ -89,6 +89,14 @@ class FakeMobileSonco(FakeSonco):
         return super().handler(request)
 
 
+@pytest.fixture(autouse=True)
+def mobile_money_on(monkeypatch):
+    """This file is the flow with SONCOPAY_MOBILE_MONEY_ENABLED=true. OFF and unset: test_soncopay_mobile_money_switch.py."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "SONCOPAY_MOBILE_MONEY_ENABLED", True)
+
+
 @pytest.fixture
 def fake(monkeypatch):
     f = FakeMobileSonco()

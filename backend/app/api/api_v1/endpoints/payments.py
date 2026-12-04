@@ -79,6 +79,9 @@ class CreatePaymentRequest(BaseModel):
 
 METHOD_UNAVAILABLE = {"code": "PAYMENT_METHOD_UNAVAILABLE",
                       "message": "This payment method is not available at the moment. Please choose another one."}
+# SONCOPAY_MOBILE_MONEY_ENABLED is off: no new mobile money payment and no request to a phone.
+MOBILE_MONEY_DISABLED = {"code": "MOBILE_MONEY_DISABLED",
+                         "message": "Mobile money is not available at the moment. Please choose another payment method."}
 
 POOL_CHECKOUT_LIMIT, POOL_CHECKOUT_WINDOW = 10, 600     # new Referral Pool checkouts per member per 10 minutes
 
@@ -153,13 +156,15 @@ async def _attach_soncopay_checkout(db: Session, deposit_id: int, description: s
     try:
         deposit = await soncopay_payments.create_checkout(db, deposit_id, description=description)
         db.commit()
-    except soncopay_payments.CheckoutClosed:
-        # SoncoPay stopped taking new payments meanwhile: nothing was sent to it.
+    except soncopay_payments.CheckoutClosed as exc:
+        # SoncoPay stopped taking new payments (or mobile money was switched off) meanwhile: nothing was sent.
         db.rollback()
         deposit = db.query(Deposit).filter(Deposit.id == deposit_id).with_for_update().one()
         if deposit.status == DepositStatus.PENDING and not deposit.external_payment_id:
             deposit.status = DepositStatus.FAILED
         db.commit()
+        if isinstance(exc, soncopay_payments.MobileMoneyDisabled):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=CHECKOUT_UNAVAILABLE)
     except (SoncoPayError, FinancialIntegrityError) as exc:
         db.rollback()
@@ -185,7 +190,8 @@ async def checkout_gateway(
         return {"provider": "none", "available": False, "message": checkout_routing.UNAVAILABLE_MESSAGE}
     if gateway == "soncopay":
         # Only the methods SoncoPay opens to this account (a card only while it lists one).
-        return {"provider": gateway, "available": True, "methods": await soncopay_payments.account_methods(db)}
+        return {"provider": gateway, "available": True, "methods": await soncopay_payments.account_methods(db),
+                "mobile_money_enabled": soncopay_payments.mobile_money_enabled()}
     return {"provider": gateway, "available": True}
 
 
@@ -365,6 +371,10 @@ async def create_payment(
                 if soncopay_settings.checkout_environment(db) != existing.provider_environment:
                     db.rollback()
                     raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=CHECKOUT_UNAVAILABLE)
+                if (soncopay_payments.is_mobile_money(soncopay_payments.deposit_method(existing))
+                        and not soncopay_payments.mobile_money_enabled()):
+                    db.rollback()
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
                 return await _attach_soncopay_checkout(
                     db, int(existing.id), f"MyHigh5 {product.name} - deposit {int(existing.id)}")
             raise HTTPException(status_code=409, detail="Payment creation is already in progress")
@@ -381,6 +391,9 @@ async def create_payment(
     wanted_method = (request.payment_method or soncopay_payments.METHOD_USDT_BSC).strip().lower()
     if wanted_method not in soncopay_payments.METHOD_LABELS and not soncopay_payments.is_mobile_money(wanted_method):
         raise HTTPException(status_code=400, detail=METHOD_UNAVAILABLE)
+    if soncopay_payments.is_mobile_money(wanted_method) and not soncopay_payments.mobile_money_enabled():
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
     method_row_id = None
     if wanted_method != soncopay_payments.METHOD_USDT_BSC:
         card_row = (soncopay_payments.payment_method_row(db, soncopay_payments.METHOD_CARD)
@@ -718,6 +731,8 @@ async def mobile_money_quote(
     """What the member's phone will be asked for this mobile money payment (SoncoPay's own figure)."""
     from app.services import soncopay_mobile_money as smm
 
+    if not soncopay_payments.mobile_money_enabled():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
     try:
         return await smm.quote(db, deposit_id, current_user.id)
     except smm.MobileMoneyError as exc:
@@ -739,6 +754,9 @@ async def mobile_money_request(
     is waiting; nothing is credited here (only SoncoPay's paid answer, read by the usual path, confirms)."""
     from app.services import soncopay_mobile_money as smm
 
+    if not soncopay_payments.mobile_money_enabled():
+        # Switched off: nothing is sent to a phone. The payment itself is still confirmed by the webhook.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=MOBILE_MONEY_DISABLED)
     if _is_rate_limited(f"mm-request:{current_user.id}", MOBILE_MONEY_LIMIT, MOBILE_MONEY_WINDOW):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                             detail={"code": "TOO_MANY_REQUESTS",

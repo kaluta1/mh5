@@ -203,6 +203,38 @@ describe('Resume payment dialog', () => {
     expect(screen.queryByText(/Receiving Address/)).toBeNull()
   })
 
+  const mobilePayment = (flow: boolean | undefined) => ({ deposit_id: 43, status: 'pending', payment_status: 'new',
+    payment_state: 'pending', is_confirmed: false, provider: 'soncopay', checkout_url: CHECKOUT, price_amount: 10,
+    price_currency: 'usd', order_id: 'mh5-idem-mm', pay_address: null, payment_method: 'mm:mtn_bj',
+    payment_method_label: 'Mobile money (mtn_bj)', ...(flow === undefined ? {} : { mobile_money_flow: flow }) })
+
+  it.each([false, undefined])('mobile money switched off (%s): no phone step, the payment goes back to the SoncoPay page', async (flow) => {
+    answer(mobilePayment(flow))
+    const mm = service as Record<string, ReturnType<typeof vi.fn>>
+    mm.getMobileMoneyQuote = vi.fn()
+    render(<ResumePaymentDialog open onOpenChange={() => {}} depositId={43} amount={10} productCode="kyc" />)
+    expect(await screen.findByTestId('resume-soncopay-link')).toHaveAttribute('href', CHECKOUT)
+    expect(screen.queryByTestId('resume-mobile-money')).toBeNull()
+    expect(screen.queryByTestId('mm-phone')).toBeNull()
+    expect(mm.getMobileMoneyQuote).not.toHaveBeenCalled()
+    delete mm.getMobileMoneyQuote
+  })
+
+  it('mobile money switched on: the phone-approval step', async () => {
+    answer(mobilePayment(true))
+    const mm = service as Record<string, ReturnType<typeof vi.fn>>
+    mm.getMobileMoneyQuote = vi.fn().mockResolvedValue({
+      deposit_id: 43, order_id: 'mh5-idem-mm', payment_method: 'mm:mtn_bj', payment_method_label: 'MTN Mobile Money (BJ)',
+      price_amount: '10.00', price_currency: 'USD', countries: ['BJ'], dial_code: '+229', phone_example: '+229 XX XX XX XX',
+      quote: { currency: 'XOF', payer_total: '6100', pay_amount: '6000', operator_fee: '100', operator_fee_percent: '1.5',
+               service_fee: null, expires_at: null } })
+    render(<ResumePaymentDialog open onOpenChange={() => {}} depositId={43} amount={10} productCode="kyc" />)
+    expect(await screen.findByTestId('resume-mobile-money')).toBeInTheDocument()
+    await waitFor(() => expect(mm.getMobileMoneyQuote).toHaveBeenCalled())
+    expect(screen.queryByTestId('resume-soncopay-link')).toBeNull()
+    delete mm.getMobileMoneyQuote
+  })
+
   it('still shows the address of a NOWPayments payment', async () => {
     answer({ deposit_id: 42, status: 'pending', payment_status: 'waiting', is_confirmed: false, provider: 'nowpayments',
       pay_address: '0xsyntheticaddress', pay_amount: '10.0', pay_currency: 'usdtbsc', price_amount: 10,

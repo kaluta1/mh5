@@ -266,6 +266,11 @@ class Settings(BaseModel):
     # owner approves it after the final audit; only the literal "true" switches it on (server restart needed).
     INTERNAL_WALLET_PAYMENTS_ENABLED: bool = (
         os.getenv("INTERNAL_WALLET_PAYMENTS_ENABLED", "false").strip().lower() == "true")
+    # SoncoPay mobile money (phone approval, 1f62511c). OFF unless the literal "true" is set (server restart
+    # needed): no new mobile money payment is offered or created and no request is sent to a phone. Payments
+    # created earlier are still confirmed by the webhook and the status checks, whatever this says.
+    SONCOPAY_MOBILE_MONEY_ENABLED: bool = (
+        os.getenv("SONCOPAY_MOBILE_MONEY_ENABLED", "false").strip().lower() == "true")
     CRYPTO_CASHOUT_MIN_USD: Decimal = Decimal(os.getenv("CRYPTO_CASHOUT_MIN_USD", "10.00"))   # owner 2026-10-30
     USD_CASHOUT_MIN_USD: Decimal = Decimal(os.getenv("USD_CASHOUT_MIN_USD", "100.00"))
     # A new or changed payout wallet is not paid to until this many hours have passed.

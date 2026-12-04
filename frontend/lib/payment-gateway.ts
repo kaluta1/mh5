@@ -67,18 +67,29 @@ function validCode(code: unknown, kind: unknown): boolean {
 }
 
 /**
+ * Mobile money is offered (and its phone step shown) only while the server says its switch
+ * (SONCOPAY_MOBILE_MONEY_ENABLED) is on. A missing or other value means off.
+ */
+export function mobileMoneyEnabled(data: unknown): boolean {
+  return !!data && typeof data === 'object' && (data as { mobile_money_enabled?: unknown }).mobile_money_enabled === true
+}
+
+/**
  * The SoncoPay methods in the server's /payments/checkout-gateway answer, in its order. Anything that is
  * not a known method is dropped; an answer without a list (an older server) means USDT on BSC only.
+ * Mobile money methods are dropped unless the answer says mobile money is switched on.
  */
 export function parseSoncoPayMethods(data: unknown): SoncoPayMethodOption[] {
   const listed = data && typeof data === 'object' ? (data as { methods?: unknown }).methods : undefined
   if (!Array.isArray(listed)) return USDT_BSC_ONLY
+  const mobileMoneyOn = mobileMoneyEnabled(data)
   const seen = new Set<string>()
   const out: SoncoPayMethodOption[] = []
   for (const item of listed) {
     if (!item || typeof item !== 'object') continue
     const m = item as Record<string, unknown>
     const kind = m.kind === 'card' || m.kind === 'mobile_money' ? m.kind : 'crypto'
+    if (kind === 'mobile_money' && !mobileMoneyOn) continue
     if (!validCode(m.code, kind) || seen.has(m.code as string)) continue
     seen.add(m.code as string)
     out.push({

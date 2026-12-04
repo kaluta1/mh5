@@ -51,11 +51,14 @@ interface PaymentDetails {
   checkout_url?: string | null
   payment_state?: PaymentState
   payment_method?: string | null
+  /** Server: the mobile money switch is on, so the phone-approval step may be shown. */
+  mobile_money_flow?: boolean
 }
 
-/** A SoncoPay mobile money payment: its own step (phone approval) polls by itself. */
+/** A SoncoPay mobile money payment with the phone step switched on: its own step polls by itself. Switched
+ * off, it is shown like any SoncoPay payment (SoncoPay's own page) and still confirmed by the server. */
 function isMobileMoneyPayment(data: PaymentDetails | null | undefined): boolean {
-  return !!data && isSoncoPay(data) && isMobileMoneyMethod(data.payment_method)
+  return !!data && isSoncoPay(data) && isMobileMoneyMethod(data.payment_method) && data.mobile_money_flow === true
 }
 
 export function ResumePaymentDialog({

@@ -226,11 +226,14 @@ export function PaymentDialog({
   // Poll the gateway while on the payment step (mobile money polls in its own step). The page says so when a
   // payment takes long and stops checking by itself after a while; it never fails a payment on its own.
   const [slowPayment, setSlowPayment] = useState(false)
+  // The phone-approval step only while the server's mobile money switch is on (its methods are listed only
+  // then). Off: a mobile money payment made earlier is shown like any SoncoPay payment (SoncoPay's own page).
+  const mobileMoneyFlow = soncopayMethods.some((m) => m.kind === 'mobile_money')
   useEffect(() => {
     if (!open || step !== 'payment' || !payment?.deposit_id || paymentConfirmed) {
       return
     }
-    if (isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method)) return
+    if (isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method) && mobileMoneyFlow) return
 
     const token = localStorage.getItem('access_token')
     if (!token) return
@@ -282,7 +285,7 @@ export function PaymentDialog({
         pollingIntervalRef.current = null
       }
     }
-  }, [open, step, payment, payment?.deposit_id, paymentConfirmed, onPaymentInitiated, t])
+  }, [open, step, payment, payment?.deposit_id, paymentConfirmed, onPaymentInitiated, t, mobileMoneyFlow])
 
   // Load NOWPayments pay currencies on method step (SoncoPay offers its methods on its own page)
   useEffect(() => {
@@ -1138,7 +1141,7 @@ export function PaymentDialog({
           )}
 
           {/* Step 3: SoncoPay mobile money (phone approval on this page) */}
-          {step === 'payment' && payment && isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method) && (
+          {step === 'payment' && payment && isSoncoPay(payment) && isMobileMoneyMethod(payment.payment_method) && mobileMoneyFlow && (
             <div className="space-y-3">
               <MobileMoneyPayment
                 depositId={payment.deposit_id}
@@ -1165,7 +1168,7 @@ export function PaymentDialog({
           )}
 
           {/* Step 3: SoncoPay hosted checkout */}
-          {step === 'payment' && payment && isSoncoPay(payment) && !isMobileMoneyMethod(payment.payment_method) && (
+          {step === 'payment' && payment && isSoncoPay(payment) && !(isMobileMoneyMethod(payment.payment_method) && mobileMoneyFlow) && (
             <div className="space-y-4" data-testid="soncopay-payment-step">
               <div className="bg-myhigh5-primary/5 dark:bg-myhigh5-primary/10 rounded-xl p-4 text-center border border-myhigh5-primary/20">
                 <p className="text-sm text-gray-600 dark:text-gray-400 mb-1">
