@@ -264,6 +264,139 @@ def test_orphan_cleanup_deletes_only_released_unreferenced_ad_files_after_the_gr
     assert (media_dir / str(adv.id) / current.rsplit("/", 1)[1]).exists()   # the current file is untouched
 
 
+# ---------------------------------------------------------------- cleanup never touches evidence (2026-12-04)
+# Rule: media of any creative version that ever served, or that a billing, review or audit record refers to,
+# is never a deletion candidate, whatever the creative's later status. Only a never-served, never-reviewed
+# draft's replaced file may be deleted, and only after the retention period.
+
+def _upload(client, h, c, cr, color):
+    r = client.post(f"{BASE}/campaigns/{c.id}/creatives/{cr.id}/image",
+                    files={"file": ("p.png", _img(900, 900, color=color), "image/png")}, headers=h)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _path(media_dir, adv, url):
+    return media_dir / str(adv.id) / url.rsplit("/", 1)[1]
+
+
+def _served_campaign(db, client, adv, media_dir):
+    """A funded campaign whose approved creative (with an uploaded image) actually served a paid impression."""
+    from app.models.advertising_v2 import AdvServeDecision
+    from app.services import ad_delivery as dl
+
+    _fund(db, adv, "50.00")
+    c = _draft_campaign(db, adv)
+    cr = wf.create_creative(db, c, dict(COMPLETE), actor_id=adv.id)
+    db.commit()
+    h = _bearer(adv)
+    served_url = _upload(client, h, c, cr, (10, 120, 200))["image_url"]
+    cr = db.query(AdvCreative).get(cr.id)
+    camp.submit_campaign(db, adv, c)
+    admin = _admin(db)
+    camp.review_creative(db, admin, cr, approve=True, note="ok")
+    camp.review_campaign(db, admin, c, approve=True, note="ok")
+    d = dl.decide(db, page_type="FEED", slot_kind="IN_FEED", slot_key="k", contestant_id=None,
+                  viewer=dl.viewer_hash(None, "10.1.2.3", "Mozilla/5.0"), now=T0)
+    assert d["fill"] and d["source"] == "MYHIGH5" and d["creative"]["image_url"] == served_url, d
+    assert db.query(AdvServeDecision).filter(AdvServeDecision.creative_id == cr.id).count() == 1
+    db.commit()
+    return c, cr, h, admin, served_url
+
+
+def _cleanup_later(db):
+    later = datetime.utcnow() + timedelta(days=fin.MEDIA_GRACE_DAYS + 1)
+    return fin.cleanup_orphan_media(db, now=later), (lambda: fin.cleanup_orphan_media(db, now=later, dry_run=False))
+
+
+def test_served_image_is_never_a_cleanup_candidate_after_rejection_and_replacement(world, client, media_dir):
+    """The reported defect: an admin rejects an already-served APPROVED creative, the advertiser replaces the
+    image, and the image that served (billing evidence) became a deletion candidate."""
+    db = world
+    _configure(db, "0.50")
+    adv = _user(db, "fin-served@t.com")
+    c, cr, h, admin, served_url = _served_campaign(db, client, adv, media_dir)
+    camp.review_creative(db, admin, cr, approve=False, note="Misleading after a complaint")
+    db.commit()
+    new_url = _upload(client, h, c, db.query(AdvCreative).get(cr.id), (200, 30, 30))["image_url"]
+    assert db.query(AdvCreative).get(cr.id).image_url == new_url != served_url
+    dry, run = _cleanup_later(db)
+    assert all(i["url"] != served_url for i in dry["items"]) and dry["candidates"] == 0, dry
+    assert run()["deleted"] == 0
+    assert _path(media_dir, adv, served_url).exists() and _path(media_dir, adv, new_url).exists()
+
+
+@pytest.mark.parametrize("end", ["PAUSED", "COMPLETED"])
+def test_served_image_survives_cleanup_when_the_campaign_is_paused_or_ended(world, client, media_dir, end):
+    db = world
+    _configure(db, "0.50")
+    adv = _user(db, f"fin-served-{end.lower()}@t.com")
+    c, cr, h, admin, served_url = _served_campaign(db, client, adv, media_dir)
+    camp.review_creative(db, admin, cr, approve=False, note="Rejected after serving")
+    db.commit()
+    _upload(client, h, c, db.query(AdvCreative).get(cr.id), (5, 5, 5))
+    if end == "PAUSED":
+        camp.set_paused(db, admin, c, paused=True)
+    else:
+        camp.complete_campaign(db, c, reason="ENDED", actor_id=admin.id)
+    db.commit()
+    assert db.query(AdvCampaign).get(c.id).status == end
+    dry, run = _cleanup_later(db)
+    assert dry["candidates"] == 0, dry
+    assert run()["deleted"] == 0 and _path(media_dir, adv, served_url).exists()
+
+
+def test_images_of_resubmitted_versions_are_kept_and_only_a_never_served_draft_file_is_deleted(world, client,
+                                                                                               media_dir):
+    db = world
+    _configure(db, "0.50")
+    adv = _user(db, "fin-versions@t.com")
+    c, cr, h, admin, served_url = _served_campaign(db, client, adv, media_dir)
+    # A revision of the served creative gets image B, is submitted and rejected (a review record refers to B),
+    # then the advertiser replaces B with C and resubmits; C is approved and the served version is archived.
+    rev = _upload(client, h, c, cr, (1, 200, 1))
+    rev_id, b_url = rev["id"], rev["image_url"]
+    assert rev_id != cr.id and db.query(AdvCreative).get(cr.id).image_url == served_url
+    wf.submit_creative(db, c, db.query(AdvCreative).get(rev_id), actor_id=adv.id)
+    camp.review_creative(db, admin, db.query(AdvCreative).get(rev_id), approve=False, note="Blurry")
+    db.commit()
+    c_url = _upload(client, h, c, db.query(AdvCreative).get(rev_id), (9, 9, 200))["image_url"]
+    wf.submit_creative(db, c, db.query(AdvCreative).get(rev_id), actor_id=adv.id)
+    camp.review_creative(db, admin, db.query(AdvCreative).get(rev_id), approve=True, note="ok")
+    db.commit()
+    assert db.query(AdvCreative).get(cr.id).review_status == "ARCHIVED"
+    # A brand-new draft creative that never went to review or served: its replaced file D is the only one
+    # that may go.
+    draft = wf.create_creative(db, c, {"headline": "Draft only"}, actor_id=adv.id)
+    db.commit()
+    d_url = _upload(client, h, c, draft, (77, 77, 77))["image_url"]
+    e_url = _upload(client, h, c, db.query(AdvCreative).get(draft.id), (88, 88, 88))["image_url"]
+    assert fin.cleanup_orphan_media(db)["candidates"] == 0                   # retention period first
+    dry, run = _cleanup_later(db)
+    assert [i["url"] for i in dry["items"]] == [d_url], dry
+    assert run()["deleted"] == 1
+    assert not _path(media_dir, adv, d_url).exists()
+    for kept in (served_url, b_url, c_url, e_url):
+        assert _path(media_dir, adv, kept).exists(), kept
+
+
+def test_cleanup_keeps_media_named_in_an_audit_record(world, client, media_dir):
+    db = world
+    _configure(db, "0.50")
+    adv = _user(db, "fin-audit@t.com")
+    c = _draft_campaign(db, adv)
+    cr = wf.create_creative(db, c, {"headline": "Pic"}, actor_id=adv.id)
+    db.commit()
+    h = _bearer(adv)
+    a_url = _upload(client, h, c, cr, (3, 3, 3))["image_url"]
+    _upload(client, h, c, db.query(AdvCreative).get(cr.id), (4, 4, 4))
+    db.add(AuditTrail(table_name="adv_creatives", record_id=cr.id, action="ADMIN_NOTE", old_values=None,
+                      new_values={"evidence": a_url}, user_id=adv.id))
+    db.commit()
+    dry, run = _cleanup_later(db)
+    assert dry["candidates"] == 0 and run()["deleted"] == 0 and _path(media_dir, adv, a_url).exists()
+
+
 # ---------------------------------------------------------------- duplication
 
 def test_duplicate_makes_a_draft_without_moving_money(world, client):

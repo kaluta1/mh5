@@ -171,6 +171,40 @@ def _referenced(db: Session, url: str) -> bool:
                                                AdvCreative.video_poster_url == url)).first() is not None
 
 
+# Audit actions that mean a creative version left the advertiser's private draft: it was sent to review,
+# reviewed, revised from an approved version or archived after serving.
+_EVIDENCE_ACTIONS = ("SUBMIT", "REVIEW", "ARCHIVE", "REVISION")
+
+
+def _is_evidence(db: Session, url: str) -> bool:
+    """True when the file is (or may be) evidence and must be kept forever, whatever the creative's later
+    status: a creative version that ever carried it was served or billed (serve decisions, impression
+    events and charges hang off the decision), was submitted for or received a review, or any advertising
+    audit record names the file. Only a never-served, never-reviewed draft's replaced file is deletable."""
+    from sqlalchemy import String, cast
+
+    from app.models.accounting import AuditTrail
+    from app.models.advertising_v2 import AdvServeDecision
+
+    creative_ids = {cid for (cid,) in db.query(AdvMediaUpload.creative_id)
+                    .filter(AdvMediaUpload.url == url, AdvMediaUpload.creative_id.isnot(None)).all()}
+    if creative_ids:
+        if db.query(AdvServeDecision.id).filter(AdvServeDecision.creative_id.in_(creative_ids)).first():
+            return True                                     # served / billed
+        if db.query(AdvCreative.id).filter(AdvCreative.id.in_(creative_ids),
+                                           or_(AdvCreative.review_status != "DRAFT",
+                                               AdvCreative.reviewed_at.isnot(None),
+                                               AdvCreative.supersedes_creative_id.isnot(None))).first():
+            return True                                     # in or through review, or a revision
+        if db.query(AuditTrail.id).filter(AuditTrail.table_name == "adv_creatives",
+                                          AuditTrail.record_id.in_(creative_ids),
+                                          AuditTrail.action.in_(_EVIDENCE_ACTIONS)).first():
+            return True                                     # a review record (the creative is a draft again)
+    return db.query(AuditTrail.id).filter(AuditTrail.table_name.like("adv!_%", escape="!"),
+                                          or_(cast(AuditTrail.new_values, String).contains(url, autoescape=True),
+                                              cast(AuditTrail.old_values, String).contains(url, autoescape=True))).first() is not None
+
+
 def _delete_stored_file(user_id: int, url: str) -> bool:
     """Delete one advertiser upload from local storage and S3. Only the uploader's own media path is accepted."""
     from app.core import storage
@@ -203,7 +237,8 @@ def _delete_stored_file(user_id: int, url: str) -> bool:
 def cleanup_orphan_media(db: Session, *, now: Optional[datetime] = None, dry_run: bool = True,
                          limit: int = 200) -> dict:
     """Files released more than MEDIA_GRACE_DAYS ago that no creative references (any campaign, any
-    status, including archived versions kept for history). dry_run only reports."""
+    status, including archived versions kept for history) and that are not evidence (_is_evidence: served,
+    billed, reviewed or named in an audit record). dry_run only reports."""
     now = now or datetime.utcnow()
     rows = (db.query(AdvMediaUpload)
             .filter(AdvMediaUpload.released_at.isnot(None), AdvMediaUpload.deleted_at.is_(None),
@@ -211,7 +246,7 @@ def cleanup_orphan_media(db: Session, *, now: Optional[datetime] = None, dry_run
             .order_by(AdvMediaUpload.id.asc()).limit(limit).all())
     candidates, deleted = [], 0
     for row in rows:
-        if _referenced(db, row.url):
+        if _referenced(db, row.url) or _is_evidence(db, row.url):
             continue
         if db.query(AdvMediaUpload.id).filter(AdvMediaUpload.url == row.url, AdvMediaUpload.released_at.is_(None),
                                               AdvMediaUpload.id != row.id).first():

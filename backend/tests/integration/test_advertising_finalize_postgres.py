@@ -154,3 +154,40 @@ def test_concurrent_autosaves_with_the_same_version_one_wins(pg):
     with Session() as db:
         row = db.get(AdvCampaign, cid)
         assert row.name == wins[0] and row.edit_version == version + 1
+
+
+def test_media_cleanup_keeps_served_reviewed_and_audited_files_on_postgres(pg):
+    """The evidence rule on real PostgreSQL (JSON audit values are cast to text there): a served creative's
+    replaced file, a reviewed-then-redrafted creative's file and a file named in an audit record are never
+    candidates; only a never-served, never-reviewed draft's replaced file is."""
+    from app.models.accounting import AuditTrail
+    from app.models.advertising_v2 import AdvCreative, AdvMediaUpload, AdvServeDecision
+
+    engine, Session = pg
+    _setup(Session)
+    adv_id = _advertiser(Session)
+    old = datetime.utcnow() - timedelta(days=fin.MEDIA_GRACE_DAYS + 2)
+    with Session() as db:
+        from app.models.user import User
+
+        adv = db.get(User, adv_id)
+        c = camp.create_campaign(db, adv, name="Evidence", budget="10.00", placements=["IN_FEED"],
+                                 start_at=datetime.utcnow(), end_at=datetime.utcnow() + timedelta(days=30))
+        served, reviewed, audited, draft = (wf.create_creative(db, c, dict(COMPLETE), actor_id=adv_id)
+                                            for _ in range(4))
+        urls = {k: f"/api/v1/media/file/{adv_id}/{uuid.uuid4()}.png" for k in ("served", "reviewed", "audited", "draft")}
+        for key, cr in (("served", served), ("reviewed", reviewed), ("audited", audited), ("draft", draft)):
+            db.add(AdvMediaUpload(user_id=adv_id, campaign_id=c.id, creative_id=cr.id, kind="IMAGE", url=urls[key],
+                                  bytes=10, released_at=old))
+        db.add(AdvServeDecision(id=str(uuid.uuid4()), slot_kind="IN_FEED", page_type="FEED", slot_key="k",
+                                source="MYHIGH5", product="ORDINARY", campaign_id=c.id, creative_id=served.id,
+                                state="CHARGED", viewer_hash="v" * 64, expires_at=datetime.utcnow()))
+        db.add(AuditTrail(table_name="adv_creatives", record_id=reviewed.id, action="REVIEW", old_values=None,
+                          new_values={"review_status": "REJECTED"}, user_id=adv_id))
+        db.add(AuditTrail(table_name="adv_creatives", record_id=audited.id, action="ADMIN_NOTE", old_values=None,
+                          new_values={"evidence": urls["audited"]}, user_id=adv_id))
+        db.commit()
+        for cr in (served, reviewed, audited, draft):
+            assert db.get(AdvCreative, cr.id).review_status == "DRAFT"
+        report = fin.cleanup_orphan_media(db)
+        assert [i["url"] for i in report["items"]] == [urls["draft"]], report
