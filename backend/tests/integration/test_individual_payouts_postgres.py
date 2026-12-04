@@ -19,6 +19,8 @@ from app.services import payout_wallet_approval as approvals
 from app.services.commission_distribution import process_payment_validation
 from tests.integration.test_payments_postgres import (  # noqa: F401
     INDIVIDUAL_PAYOUTS,
+    SONCOPAY_CONFIRMATION,
+    SONCOPAY_PAYOUTS,
     _settings,
     cashout_row,
     engine_on,
@@ -42,9 +44,23 @@ def _indexes(engine) -> dict:
                                    "and tablename = 'affiliate_cashout_requests'")).fetchall())
 
 
+def _destinations_schema(engine) -> tuple:
+    """soncopay_payout_destinations (created by c9e1f3a5b7d0, the one later table that references
+    payout_wallet_approvals; b0d2f4a6c8e1 adds columns): its columns and its foreign keys."""
+    with engine.connect() as c:
+        columns = c.execute(text("select column_name, data_type, is_nullable from information_schema.columns "
+                                 "where table_schema = 'public' and table_name = 'soncopay_payout_destinations' "
+                                 "order by 1")).fetchall()
+        keys = c.execute(text("select pg_get_constraintdef(oid) from pg_constraint where contype = 'f' "
+                              "and conrelid = to_regclass('soncopay_payout_destinations') order by 1")).fetchall()
+    return columns, keys
+
+
 def test_migration_down_and_up_keeps_every_existing_row_and_rebuilds_the_same_schema(pg):
     engine, Session = pg
     built = schema_snapshot(engine)
+    destinations = _destinations_schema(engine)
+    assert destinations[0] and any("payout_wallet_approvals" in k[0] for k in destinations[1])
     with Session() as db:
         seed_ledger(db)
         user = member(db, "m1", method="CRYPTO", approved=False)   # production today: no wallet decision yet
@@ -53,12 +69,20 @@ def test_migration_down_and_up_keeps_every_existing_row_and_rebuilds_the_same_sc
         db.commit()
     with engine.connect() as c:
         before = c.execute(text("select id, status, gross_amount from affiliate_cashout_requests order by id")).fetchall()
+    # The schema is at the head. Going below c8e0f2a4b6d8, Alembic first steps down, newest first, the later
+    # revisions that build on payout_wallet_approvals: b0d2f4a6c8e1 (columns of soncopay_payout_destinations) and
+    # c9e1f3a5b7d0 (that table, whose foreign key references payout_wallet_approvals). Then c8e0f2a4b6d8 itself.
+    migrate(engine, SONCOPAY_CONFIRMATION, "downgrade")
+    migrate(engine, SONCOPAY_PAYOUTS, "downgrade")
     migrate(engine, INDIVIDUAL_PAYOUTS, "downgrade")
     assert "uq_cashout_commission_live" not in _indexes(engine)
     assert "commission_id IS NULL" not in _indexes(engine)["uq_cashout_one_active_per_user"]
     migrate(engine, INDIVIDUAL_PAYOUTS, "upgrade")
     migrate(engine, INDIVIDUAL_PAYOUTS, "upgrade")                     # re-running is a no-op
+    migrate(engine, SONCOPAY_PAYOUTS, "upgrade")                       # back up to the head, oldest first
+    migrate(engine, SONCOPAY_CONFIRMATION, "upgrade")
     assert schema_snapshot(engine) == built
+    assert _destinations_schema(engine) == destinations
     with engine.connect() as c:
         after = c.execute(text("select id, status, gross_amount from affiliate_cashout_requests order by id")).fetchall()
         assert after == before

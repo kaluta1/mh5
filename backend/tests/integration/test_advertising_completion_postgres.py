@@ -15,6 +15,26 @@ from tests.integration.test_payments_postgres import migrate
 
 pytestmark = [pytest.mark.integration, pytest.mark.postgres]
 COMPLETION = "e5a7c9e1f3b4_advertising_completion.py"
+# The advertising migrations after Prompt 4, in chain order up to the head (test_payments_postgres asserts the chain).
+LATER_ADVERTISING = ("d4f6a8b0c2e5_advertising_phase_a_packages.py", "e7b9d1f3a5c8_advertising_phase_a_remediation.py",
+                     "f1a3c5e7b9d2_advertising_workflow.py", "a2c4e6f8b0d3_advertising_final_integration.py",
+                     "c7e9a1b3d5f8_advertising_finalize.py")
+# Tables those later migrations create (dropped first so each migration builds its own).
+LATER_TABLES = ("adv_media_uploads", "adv_lead_access_log", "adv_sponsor_adjustments", "adv_sponsor_offsets",
+                "adv_sponsor_receivables", "adv_fixed_allocations", "adv_geo_attestations", "adv_leads", "adv_bookings")
+
+
+def _advertising_schema_at_head(engine):
+    """The advertising tables built by their migrations, Prompt 4 then every later advertising migration up to the
+    head: the schema the current models (and production after the deploy) use."""
+    with engine.begin() as c:
+        for table in LATER_TABLES:
+            c.execute(text(f"DROP TABLE IF EXISTS {table} CASCADE"))
+    _drop_model_tables(engine)
+    migrate(engine, ADVERTISING, "upgrade")
+    migrate(engine, COMPLETION, "upgrade")
+    for filename in LATER_ADVERTISING:
+        migrate(engine, filename, "upgrade")
 
 
 def _user(engine, email):
@@ -79,9 +99,8 @@ def test_unset_prices_become_the_approved_policy(pg):  # noqa: F811
 
 def test_racing_cancellations_release_the_budget_once(pg):  # noqa: F811
     engine, Session = pg
-    _drop_model_tables(engine)
-    migrate(engine, ADVERTISING, "upgrade")
-    migrate(engine, COMPLETION, "upgrade")
+    # Upgraded to the head: the service and models use columns added after Prompt 4 (e.g. unit_rate_usd).
+    _advertising_schema_at_head(engine)
     from app.models.advertising_v2 import AdvCampaign, AdvCreditMovement
     from app.models.user import User
     from app.services import ad_campaigns as camp

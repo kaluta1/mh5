@@ -155,6 +155,25 @@ def test_4_packages_are_off_by_default_and_not_ready_ones_can_never_be_switched_
     assert catalog["daily_city"]["state"] == "NOT_READY"
 
 
+def test_4b_daily_city_is_unreachable_while_not_ready_even_with_every_setting_on():
+    """Daily City stays NOT READY in code (ad_packages), whatever the database says: it cannot be switched on,
+    bought, created or served, even with it listed in enabled_packages, a threshold set and every global switch
+    on. (Its concurrent serving rotation is best-effort: see test_d5 on PostgreSQL. It must not ship as is.)"""
+    from types import SimpleNamespace
+
+    package = pk.PACKAGES["daily_city"]
+    assert package.not_ready
+    cfg = SimpleNamespace(enabled_packages=["daily_city"], daily_city_min_impressions=100, campaigns_enabled=True,
+                          funding_enabled=True)
+    assert pk.deliverable(cfg, package) == (False, "NOT_READY")       # never served
+    assert pk.availability(cfg, package) == (False, "NOT_READY")      # never offered for purchase
+    for gate in (lambda: pk.require_creatable(cfg, package), lambda: pk.require_available(cfg, package),
+                 lambda: pk.check_enable(["daily_city"], cfg)):
+        with pytest.raises(pk.PackageError) as e:
+            gate()
+        assert e.value.code == "NOT_READY"
+
+
 def test_4c_daily_city_threshold_gate_when_ready(world, city_ready):
     db = world
     _settings(db)
